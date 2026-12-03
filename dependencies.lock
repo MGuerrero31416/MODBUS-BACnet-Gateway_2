@@ -23,7 +23,8 @@ dependencies:
     version: c2935e962cbcaa9ed76b7cae30f47be14c860651
 direct_dependencies:
 - espressif/esp-modbus
+- idf
 - u8g2
-manifest_hash: 72719f3b403e7d3e3cc6d4d987fd5376154be0e61fee3ebf57c28215438ae99a
+manifest_hash: a52e61958fc4edda3c07f40cfcb67b192ca76ee7c3a86f286666e7aba652a3e9
 target: esp32s3
 version: 3.0.0

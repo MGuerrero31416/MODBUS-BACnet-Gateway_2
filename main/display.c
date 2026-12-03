@@ -1,4 +1,5 @@
 #include "display.h"
+#include "User_Settings.h"
 
 #include "driver/gpio.h"
 #include "driver/i2c_master.h"
@@ -9,6 +10,7 @@
 #include "freertos/task.h"
 #include "u8g2.h"
 
+#include <inttypes.h>
 #include <stdio.h>
 
 #define TAG "display"
@@ -17,6 +19,7 @@
 #define OLED_SDA_GPIO 17
 #define OLED_SCL_GPIO 18
 #define OLED_RESET_GPIO 21
+#define OLED_VEXT_GPIO 36
 
 static i2c_master_bus_handle_t display_bus;
 static i2c_master_dev_handle_t display_device;
@@ -103,7 +106,7 @@ esp_err_t display_init(void)
 {
     display_ready = false;
     const gpio_config_t output = {
-        .pin_bit_mask = (1ULL << OLED_RESET_GPIO),
+        .pin_bit_mask = (1ULL << OLED_RESET_GPIO) | (1ULL << OLED_VEXT_GPIO),
         .mode = GPIO_MODE_OUTPUT,
     };
     const i2c_master_bus_config_t bus_config = {
@@ -116,13 +119,15 @@ esp_err_t display_init(void)
     };
 
     ESP_RETURN_ON_ERROR(gpio_config(&output), TAG, "OLED GPIO setup failed");
+    ESP_RETURN_ON_ERROR(gpio_set_level(OLED_VEXT_GPIO, 0), TAG, "OLED VEXT enable failed");
+    vTaskDelay(pdMS_TO_TICKS(10));
     gpio_set_level(OLED_RESET_GPIO, 0);
     vTaskDelay(pdMS_TO_TICKS(10));
     if (display_bus == NULL) {
         ESP_RETURN_ON_ERROR(i2c_new_master_bus(&bus_config, &display_bus), TAG, "I2C bus setup failed");
     }
 
-    u8g2_Setup_ssd1306_i2c_128x64_noname_f(&display, U8G2_R2, u8g2_i2c_callback, u8g2_gpio_delay_callback);
+    u8g2_Setup_ssd1306_i2c_128x64_noname_f(&display, U8G2_R0, u8g2_i2c_callback, u8g2_gpio_delay_callback); // U8G2_R0 = rotation
     u8g2_SetI2CAddress(&display, OLED_ADDRESS * 2);
     u8g2_InitDisplay(&display);
     const uint8_t scan_clock_command[] = {0x00, 0xD5, 0xF0};
@@ -137,97 +142,38 @@ esp_err_t display_init(void)
     return ESP_OK;
 }
 
-esp_err_t display_show_tx(uint32_t device_id, uint32_t transmitted, float analog_value)
+esp_err_t display_show_modbus_values(
+    const display_modbus_value_t values[DISPLAY_MODBUS_VALUE_COUNT])
 {
+    ESP_RETURN_ON_FALSE(values != NULL, ESP_ERR_INVALID_ARG, TAG,
+        "NULL Modbus display values");
     if (!display_ready) {
         return ESP_ERR_INVALID_STATE;
     }
 
     char line[24];
-    char value[12];
+    bool any_available = false;
+    for (size_t i = 0; i < DISPLAY_MODBUS_VALUE_COUNT; ++i) {
+        any_available |= values[i].available;
+    }
     u8g2_ClearBuffer(&display);
 
     u8g2_SetFont(&display, u8g2_font_6x13B_tr);
-    snprintf(line, sizeof(line), "TX ID: %lu",
-             (unsigned long)device_id);
-    u8g2_DrawStr(&display, 0, 13, line);
-    const uint8_t sent_x = u8g2_GetStrWidth(&display, line) + 4;
-
-    u8g2_SetFont(&display, u8g2_font_6x13_tr);
-    snprintf(line, sizeof(line), "Sent: %lu",
-             (unsigned long)transmitted);
-    u8g2_DrawStr(&display, sent_x, 13, line);
+    snprintf(line, sizeof(line), "ID: %" PRIu32, USER_BACNET_DEVICE_INSTANCE);
+    u8g2_DrawStr(&display, 0, 13,
+        any_available ? line : "Modbus offline");
     u8g2_DrawLine(&display, 0, 15, 127, 15);
 
-    u8g2_SetFont(&display, u8g2_font_6x13_tr);
-    u8g2_DrawStr(&display, 0, 38, "Analog:");
-    snprintf(value, sizeof(value), "%.2f", (double)analog_value);
-    u8g2_DrawStr(&display, 48, 38, value);
-
-    return display_send_buffer();
-}
-
-esp_err_t display_show_sen54_tx(uint32_t device_id, uint32_t transmitted, float voc,
-                                float temperature, float pm2_5, float humidity)
-{
-    if (!display_ready) {
-        return ESP_ERR_INVALID_STATE;
+    u8g2_SetFont(&display, u8g2_font_6x10_tr);
+    for (size_t i = 0; i < DISPLAY_MODBUS_VALUE_COUNT; ++i) {
+        if (values[i].available) {
+            snprintf(line, sizeof(line), "P%u: %.6g",
+                (unsigned)(i + 1U), values[i].value);
+        } else {
+            snprintf(line, sizeof(line), "P%u: --", (unsigned)(i + 1U));
+        }
+        u8g2_DrawStr(&display, 0, 26 + i * 12, line);
     }
 
-    char line[24];
-    char value[12];
-    u8g2_ClearBuffer(&display);
-
-    u8g2_SetFont(&display, u8g2_font_6x13B_tr);
-    snprintf(line, sizeof(line), "TX ID: %lu", (unsigned long)device_id);
-    u8g2_DrawStr(&display, 0, 13, line);
-    const uint8_t sent_x = u8g2_GetStrWidth(&display, line) + 4;
-
-    u8g2_SetFont(&display, u8g2_font_6x13_tr);
-    snprintf(line, sizeof(line), "Sent: %lu", (unsigned long)transmitted);
-    u8g2_DrawStr(&display, sent_x, 13, line);
-    u8g2_DrawLine(&display, 0, 15, 127, 15);
-
-    u8g2_SetFont(&display, u8g2_font_6x13_tr);
-    u8g2_DrawStr(&display, 0, 31, "VOC:");
-    snprintf(value, sizeof(value), "%.0f", (double)voc);
-    u8g2_DrawStr(&display, 30, 31, value);
-    u8g2_DrawStr(&display, 74, 31, "T:");
-    snprintf(value, sizeof(value), "%.1f", (double)temperature);
-    u8g2_DrawStr(&display, 90, 31, value);
-
-    u8g2_DrawStr(&display, 0, 47, "PM2.5:");
-    snprintf(value, sizeof(value), "%.0f", (double)pm2_5);
-    u8g2_DrawStr(&display, 42, 47, value);
-    u8g2_DrawStr(&display, 74, 47, "HR:");
-    snprintf(value, sizeof(value), "%.0f", (double)humidity);
-    u8g2_DrawStr(&display, 96, 47, value);
-
-    return display_send_buffer();
-}
-
-esp_err_t display_show_measurement_unavailable(void)
-{
-    if (!display_ready) {
-        return ESP_ERR_INVALID_STATE;
-    }
-
-    u8g2_ClearBuffer(&display);
-    u8g2_SetFont(&display, u8g2_font_9x15B_tr);
-    u8g2_DrawStr(&display, 0, 24, "Modbus offline");
-    u8g2_DrawStr(&display, 0, 50, "Retrying...");
-    return display_send_buffer();
-}
-
-esp_err_t display_show_sensor_unavailable(void)
-{
-    if (!display_ready) {
-        return ESP_ERR_INVALID_STATE;
-    }
-
-    u8g2_ClearBuffer(&display);
-    u8g2_SetFont(&display, u8g2_font_9x15B_tr);
-    u8g2_DrawStr(&display, 0, 24, "SEN54 offline");
-    u8g2_DrawStr(&display, 0, 50, "Retrying...");
     return display_send_buffer();
 }

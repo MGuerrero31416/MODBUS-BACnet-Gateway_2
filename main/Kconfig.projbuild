@@ -1,11 +1,138 @@
-choice SENSOR_TYPE
-    prompt "Sensor type"
-    default SENSOR_TYPE_SEN54
+menu "Modbus BACnet Gateway"
 
-config SENSOR_TYPE_SEN54
-    bool "SEN54"
+config USER_DISPLAY_NONE
+    bool
+    default y
 
-config SENSOR_TYPE_MODBUS
-    bool "Modbus RTU"
+config USER_DISPLAY_LORA_GATEWAY
+    bool
+    default n
+
+config USER_DISPLAY_LVGL_TDISPLAY_S3
+    bool
+    default n
+
+config USER_TOUCH_CST816
+    bool
+    default n
+
+config USER_TOUCH_CST816_SDA_GPIO
+    int
+    default 18
+
+config USER_TOUCH_CST816_SCL_GPIO
+    int
+    default 17
+
+config USER_TOUCH_CST816_RST_GPIO
+    int
+    default 21
+
+config USER_TOUCH_CST816_INT_GPIO
+    int
+    default 16
+
+config USER_MODBUS_RTU
+    bool "Enable Modbus RTU polling"
+    default y
+
+if USER_MODBUS_RTU
+
+config USER_MODBUS_UART_PORT
+    int "Modbus UART"
+    range 1 2
+    default 1
+
+config USER_MODBUS_UART_TX_GPIO
+    int "Modbus TX GPIO"
+    range 0 48
+    default 4
+
+config USER_MODBUS_UART_RX_GPIO
+    int "Modbus RX GPIO"
+    range 0 48
+    default 6
+
+config USER_MODBUS_UART_DE_GPIO
+    int "Modbus RS-485 DE/RE GPIO"
+    range 0 48
+    default 5
+
+config USER_MODBUS_BAUD_RATE
+    int "Modbus baud rate"
+    range 1200 115200
+    default 9600
+
+choice USER_MODBUS_PARITY
+    prompt "Modbus parity"
+    default USER_MODBUS_PARITY_NONE
+
+config USER_MODBUS_PARITY_NONE
+    bool "None"
+
+config USER_MODBUS_PARITY_EVEN
+    bool "Even"
+
+config USER_MODBUS_PARITY_ODD
+    bool "Odd"
 
 endchoice
+
+config USER_MODBUS_STOP_BITS
+    int "Modbus stop bits"
+    range 1 2
+    default 1
+
+config USER_MODBUS_RESPONSE_TIMEOUT_MS
+    int "Modbus response timeout (ms)"
+    range 10 10000
+    default 1000
+
+config USER_MODBUS_RETRIES
+    int "Modbus retries"
+    range 0 10
+    default 2
+
+config USER_MODBUS_POLL_INTERVAL_MS
+    int "Default point poll interval (ms)"
+    range 100 3600000
+    default 5000
+
+config USER_MODBUS_MAX_READ_REGISTERS
+    int "Maximum registers per read"
+    range 2 125
+    default 2
+
+config USER_MODBUS_MAX_READ_BITS
+    int "Maximum bits per read"
+    range 1 2000
+    default 1
+
+config USER_MODBUS_BACKOFF_MAX_MS
+    int "Maximum slave backoff (ms)"
+    range 1000 60000
+    default 30000
+
+endif
+
+config USER_MSTP_UART_PORT
+    int "BACnet MS/TP UART"
+    range 1 2
+    default 2
+
+config USER_MSTP_UART_TX_GPIO
+    int "BACnet MS/TP TX GPIO"
+    range 0 48
+    default 47
+
+config USER_MSTP_UART_RX_GPIO
+    int "BACnet MS/TP RX GPIO"
+    range 0 48
+    default 48
+
+config USER_MSTP_UART_DE_GPIO
+    int "BACnet MS/TP RS-485 DE/RE GPIO"
+    range 0 48
+    default 1
+
+endmenu
