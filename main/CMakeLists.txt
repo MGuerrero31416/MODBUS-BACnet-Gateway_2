@@ -1,4 +1,37 @@
-idf_component_register(SRCS "main.c" "display.c" "sen54.c" "modbus_sensor.c" "lora_sx1262.c" "telemetry_packet.c"
-                    INCLUDE_DIRS "."
-                    REQUIRES esp_driver_gpio esp_driver_i2c esp_driver_spi esp_driver_uart esp_timer
-                             espressif__esp-modbus u8g2)
+idf_component_register(
+    SRCS
+        "main.c"
+        "display.c"
+        "User_Settings.c"
+        "app/app_storage.c"
+        "app/modbus_engine.c"
+        "app/modbus_service.c"
+        "app/point_mapping.c"
+        "bacnet/bacnet_app.c"
+        "bacnet/bacnet_coordinator.c"
+        "bacnet/bacnet_event_bus.c"
+        "bacnet/mapped_objects.c"
+        "platform/gateway_hardware.c"
+        "platform/mstp_rs485.c"
+        "platform/wifi_helper.c"
+    INCLUDE_DIRS
+        "."
+        "app"
+        "bacnet"
+        "platform"
+    REQUIRES
+        bacnet-stack
+        espressif__esp-modbus
+        esp_driver_gpio
+        esp_driver_i2c
+        esp_driver_uart
+        esp_timer
+        u8g2
+    PRIV_REQUIRES
+        esp_event
+        esp_hw_support
+        esp_netif
+        esp_wifi
+        lwip
+        nvs_flash
+)
