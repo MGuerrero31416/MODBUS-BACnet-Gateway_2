@@ -1,176 +1,135 @@
-# ESP32 LoRa Modbus Sensor Transmitter
+# ESP32-S3 Modbus to BACnet Gateway
 
-Wireless sensor transmitter based on the **Heltec WiFi LoRa 32 V3 and V4 (SX1262)**. It supports either the Sensirion SEN54 environmental sensor or a Modbus RTU analog sensor connected through an RS-485 transceiver.
+This ESP-IDF firmware polls a Modbus RTU slave and publishes configured points
+as BACnet objects over BACnet/IP on Wi-Fi and BACnet MS/TP on an independent
+RS-485 bus. The BACnet stack and gateway services are based on
+[ESP32-MODBUS-Bacnet-Gateway](https://github.com/MGuerrero31416/ESP32-MODBUS-Bacnet-Gateway).
 
-The current Modbus configuration reads a single unsigned 16-bit analog register. The register mapping, data type, scaling and offset can be adjusted to match the connected sensor. The implementation can also be extended to support multiple registers or other data types.
+## Default points
 
-This project is the transmitter side of the **LoRa BACnet Gateway** located here:
+The starter mappings read Modbus unit 1, input registers 0 through 3
+(function code 04), as unsigned 16-bit values. They are exposed as BACnet
+Analog Input instances 1 through 4 and polled every five seconds. Edit `USER_POINT_MAPPINGS` in
+`main/User_Settings.c` to map other registers, data formats, and BACnet objects.
+Addresses in the mapping are zero-based Modbus protocol addresses.
 
-https://github.com/MGuerrero31416/LoRa-BACnet-Gateway
+## OLED display
 
-The selected sensor's measurements are sent over LoRa to the gateway, which exposes them through **BACnet MS/TP** for building automation integration. Tested with a Johnson Controls Metasys.
+The 128x64 OLED shows the first four configured points together as P1 through
+P4 (input registers 0 through 3 with the default mappings). The screen refreshes
+once per second using the latest acquired values; Modbus polling remains every
+five seconds. Values use up to six significant digits. Each unacquired, failed,
+stale, or missing point shows `--` independently, without hiding the other
+readings. The header shows `ID: <USER_BACNET_DEVICE_INSTANCE>`. When none is
+available, the header shows `Modbus offline`.
 
-## Sensor Selection
+## Network and BACnet identity
 
-Choose **Sensor type** in ESP-IDF menuconfig (`idf.py menuconfig`). The default is **SEN54**; select **Modbus RTU** to use an RS-485 analog sensor. Rebuild after changing the choice. Only the selected sensor is initialized or read.
+Copy `main/User_Private_Settings.example.h` to
+`main/User_Private_Settings.h` and set the Wi-Fi SSID and password. The private
+file is ignored by Git. Replace the example credentials before first boot;
+BACnet/IP requires a successful Wi-Fi connection. BACnet/IP is enabled and
+MS/TP is disabled in the current Board A isolation-test configuration. Enable
+MS/TP with `USER_ENABLE_BACNET_MSTP` after wiring and configuring its bus. Wi-Fi
+uses the static IPv4 settings in `main/User_Settings.c` by default; set
+`USER_WIFI_USE_STATIC_IP` to `false` to use DHCP. Set a unique BACnet device
+instance and MS/TP MAC address for the installation. BBMD registration is
+disabled until `USER_ENABLE_BBMD` and the BBMD address are configured.
 
-**SEN54** uses Device ID `1` and sends temperature, humidity, PM2.5, and VOC in their original packet fields. 
-**Modbus** uses Device ID `2` and sends its analog register value in the packet's VOC field. Temperature, humidity, and PM2.5 are set to `-1.0` to indicate unavailable measurements.. Use the matching Device ID and sensor selection expected by the gateway. 
+## Serial wiring (Board A Modbus isolation test)
 
-Both selections retain the 26-byte packet format and 2-second transmission interval.
+| Bus | UART | TX | RX | RS-485 DE + /RE |
+|---|---:|---:|---:|---:|
+| Modbus RTU (Board A) | 1 | GPIO4 | GPIO6 | GPIO5 |
+| BACnet MS/TP (disabled) | 2 | GPIO47 | GPIO48 | GPIO1 |
 
-## Hardware Photos
+This temporary test sets Modbus to the known-working Board A in `sdkconfig`
+and `sdkconfig.defaults`, and sets `USER_ENABLE_BACNET_MSTP=false` in
+`main/User_Settings.c`. BACnet/IP stays enabled. UART numbers, baud rates,
+device instance, and MS/TP MAC are unchanged.
 
-<img src="docs/images/TX.jpg" alt="LoRa sensor transmitter" />
-<img src="docs/images/TX_2.jpg" alt="LoRa sensor transmitter" />
-<img src="docs/images/TX-RX.jpg" alt="LoRa transmitter and receiver setup" />
-<img src="docs/images/RX_2.jpg" alt="LoRa receiver connected to Johnson Controls NAE" />
+With power off, disconnect the NAE trunk from Board A (GPIO4/6/5), then move
+the PowerHud slave simulator's A/B and reference-ground connection from Board
+B to Board A. Do not join the NAE trunk and Modbus bus. No desoldering or
+ESP32-side rewiring is needed. Leave PowerHud at unit 1, 9600 baud, 8N1 with
+input registers 0 through 3. NAE communication is unavailable during this test.
 
-## System Architecture
+To restore the last working NAE configuration after testing, set Modbus back
+to TX47/RX48/DE1 and MS/TP to TX4/RX6/DE5 in both configuration files, set
+`USER_ENABLE_BACNET_MSTP=true`, and reconnect the external buses with power
+off. Preserve the A/B orientation that worked with the NAE. The menuconfig
+defaults in `main/Kconfig.projbuild` retain the original, pre-swap assignments.
 
-```text
-SEN54 (I2C) ──┐
-              ├──> ESP32-S3 + SX1262 ──LoRa──> LoRa BACnet Gateway
-Modbus RTU ───┘                                      |
- (RS-485)                                            | RS-485 / BACnet MS/TP
-                                                     v
-                                               Building Automation System
-```
+Use separate RS-485 transceivers for the two buses. The OLED remains on I2C0
+(SDA GPIO17, SCL GPIO18, reset GPIO21, power GPIO36). Change UART and GPIO
+assignments under `Modbus BACnet Gateway` in `idf.py menuconfig` if your board
+uses different pins. Confirm the selected pins are available on the specific
+ESP32-S3 module and are not reserved for flash, PSRAM, USB, or other hardware.
+Existing `sdkconfig` files retain their configured values when defaults change;
+confirm all six GPIO settings match the isolation-test table above before flashing.
 
-Only one sensor can be selected at a time. SEN54 uses I2C on GPIO4 (SDA) and GPIO6 (SCL), while Modbus uses UART1 on GPIO4 (TX) and GPIO6 (RX). These interfaces share pins and therefore cannot be used simultaneously.
+The default Modbus format is 9600 baud, 8N1, unit 1, input register 0. The
+default MS/TP settings are 38400 baud, MAC 34, Max Master 126, and four Max Info
+Frames. The baud rate, Max Master, Max Info Frames, and 1 kHz FreeRTOS tick
+match the LoRa-BACnet-Gateway model project; this gateway retains its own MAC
+and serial pins.
 
-## Related Project
+The MS/TP outgoing queue has eight slots, separate from the four-frame
+per-token limit. As in the working model, startup I-Am broadcasts are deferred
+until runtime tasks are active, then repeated every five seconds during the
+first minute and every minute thereafter. A randomized restart sequence marks
+each boot. UART FIFO/idle thresholds use the driver defaults and DE stays high
+for 1 ms after successful transmission, matching the model's serial timing.
+The UART RX pin has an idle-high pull-up because MAX485 RO is high-impedance
+while the joined DE+/RE signal disables reception during transmission.
 
-The corresponding receiving gateway is the [LoRa BACnet Gateway](https://github.com/MGuerrero31416/LoRa-BACnet-Gateway). It decodes the transmitter's packet and exposes the received values through BACnet MS/TP.
+## Serial commissioning and diagnostics
 
-## Modbus RTU / RS-485 Wiring
+MS/TP requires `CONFIG_FREERTOS_HZ=1000`. At 100 Hz, the receive task's 1 ms
+delay rounds down to zero, causing a high-priority busy loop instead of the
+required periodic service. Set the tick rate in existing `sdkconfig` files
+as well as defaults. Startup rejects an incompatible tick rate.
 
-When **Modbus RTU** is selected, the Modbus master uses UART1 and an external RS-485 transceiver:
+For the NAE, confirm the trunk is 38400 baud and its Max Master includes MAC
+34. MAC 34 and device instance 55534 must be unique. This firmware exposes
+the device on both links; it does not route BACnet/IP traffic onto MS/TP.
+Every 30 seconds, the serial log reports MS/TP RX bytes, preambles, and
+received BACnet PDUs. No RX bytes suggests a wiring, transceiver, or inactive
+trunk issue; bytes without valid preambles suggest baud, polarity, or noise.
+PDU counts exclude token and Poll For Master frames. Additional cumulative
+statistics show transmitted frames, valid/invalid received frames, CRC errors,
+received Poll For Master frames, and lost tokens. Each interval also logs up to
+32 received UART bytes in hexadecimal. If repeated samples have no `55 FF`
+preamble, discovery/queue changes alone cannot resolve the reception problem:
+verify the actual trunk baud rate, A/B polarity, transceiver supply/logic
+levels, ground, and the configured MS/TP RX signal. MS/TP is disabled for the
+current Board A test; these diagnostics apply when it is re-enabled.
 
-- ESP32 TX: `GPIO4` to transceiver DI
-- ESP32 RX: `GPIO6` from transceiver RO
-- UART RTS: `GPIO5` connected to both transceiver DE and active-low `/RE`
-- Transceiver A/B: to the Modbus device's RS-485 pair; connect grounds
+All-zero RX samples with one received byte per transmitted frame strongly
+suggest local direction-switching artefacts rather than valid trunk traffic.
+The RX pull-up prevents a floating input while RO is disabled, but cannot
+correct a transceiver that actively drives RO low. Verify DI, RO, and joined
+DE+/RE against the active protocol's GPIO settings. During receive, DE+/RE must be low
+and RO should be UART idle-high between frames, at a voltage safe for a 3.3 V
+input. Check the transceiver and A/B wiring against the working installation.
 
-GPIO4, GPIO5 and GPIO6 are exposed on the Heltec V4.2.0 header J3 pins 15, 16 and 17, respectively.
+The gateway is a Modbus **master**. Windows PowerHud must run as an RTU
+**slave/server**, unit 1, 9600 baud, 8N1, serving input registers 0 through 3.
+The default polling groups these into two FC04 reads of two registers each.
+The firmware logs the first successful value for each point and recovery
+after a communication error. Failed requests include unit, function,
+address, count, and ESP error; 30-second summaries distinguish timeouts
+from exception responses. A timeout alone does not establish a mapping bug:
+check that the simulator receives the requests and sends responses.
 
-**V4.3 radio wiring conflict:** the V4.3 KCT8103L radio uses GPIO5 as CTX. The existing Modbus RTS mapping also uses GPIO5, so Modbus RS-485 and the V4.3 radio cannot both use GPIO5 simultaneously. Reassign the Modbus RTS pin and update `MODBUS_UART_RTS_GPIO` before using Modbus RTU on a V4.3 board.
+On each separate MAX485 board, connect DE and active-low /RE together to
+that bus's direction GPIO, connect a common reference ground, and verify
+A/B polarity, bus bias, and termination. Ensure the transceiver's RO output
+is safe for the ESP32's 3.3 V inputs.
 
-The ESP-Modbus RTU master configures UART1 for hardware RS-485 half-duplex operation. No separate GPIO direction-control task is used.
+## Build
 
-Modbus settings are grouped at the top of main/modbus_sensor.c:
-
-- Slave/unit ID: 1
-- Register function: 0x04 (Read Input Registers)
-- Register address: 0 (zero-based)
-- Register count: 1
-- Baud rate: 9600
-- Serial format: 8N1
-- Scale: 1.0
-- Offset: 0.0
-
-Adjust these settings to match the connected device.
-
-The default measurement is an unsigned 16-bit register value converted using:
-
-measurement = raw * scale + offset
-
-## OLED GPIO / I2C Wiring
-
-The SSD1306 OLED uses a separate I2C bus:
-
-- Display: SSD1306 128x64
-- I2C bus: `I2C_NUM_0`
-- SDA GPIO: `GPIO17`
-- SCL GPIO: `GPIO18`
-- I2C address: `0x3C`
-- Clock speed: `400000 Hz`
-- Reset GPIO: `GPIO21`
-- Power-enable GPIO: `GPIO36`
-
-GPIO36 is active-low VEXT. It is initialized and held low by the LoRa radio initialization, independently of OLED enable or OLED initialization.
-
-## LoRa Radio and FEM Wiring
-
-The radio implementation targets the Heltec WiFi LoRa 32 V4.3 KCT8103L FEM configuration:
-
-- SX1262 NSS: `GPIO8`
-- SPI SCK: `GPIO9`
-- SPI MOSI: `GPIO10`
-- SPI MISO: `GPIO11`
-- Radio RESET: `GPIO12`
-- Radio BUSY: `GPIO13`
-- Radio DIO1: `GPIO14`
-- FEM power: `GPIO7`
-- FEM CSD: `GPIO2`
-- FEM CTX: `GPIO5`
-- Board VEXT: `GPIO36`, active-low
-
-SX1262 DIO2 controls the KCT8103L CPS function through the RF-switch configuration. CTX is low for RX and high for TX. FEM power and CSD are enabled during radio initialization.
-
-The SX1262 TCXO setting remains 3.3 V with a 5 ms startup delay. The TCXO voltage setting must not be changed without verified hardware information.
-
-LDRO is calculated automatically from the configured spreading factor and bandwidth:
-
-```text
-symbol_duration = 2^SF / LoRa_bandwidth
-LDRO = 1 when symbol_duration >= 16 ms, otherwise 0
-```
-
-For the current 125 kHz bandwidth:
-
-- SF10: LDRO 0
-- SF11: LDRO 1
-- SF12: LDRO 1
-
-The current radio settings are 923 MHz, 125 kHz bandwidth, SF10, coding rate 4/5, preamble length 12, 22 dBm TX power, explicit header, and CRC enabled.
-
-## LoRa Packet
-
-The transmitter sends a fixed 26-byte packet. All multi-byte values use little-endian byte order, and floating-point values use the ESP32's 32-bit IEEE-754 representation.
-
-| Offset | Size | Field | Encoding |
-| ---: | ---: | --- | --- |
-| 0 | 1 | Protocol version | `uint8_t` |
-| 1 | 4 | Device ID | `uint32_t`, little-endian |
-| 5 | 4 | Sequence number | `uint32_t`, little-endian |
-| 9 | 4 | Temperature (SEN54) / unavailable (`-1.0`, Modbus) | 32-bit float, little-endian |
-| 13 | 4 | Relative humidity (SEN54) / unavailable (`-1.0`, Modbus) | 32-bit float, little-endian |
-| 17 | 4 | PM2.5 (SEN54) / unavailable (`-1.0`, Modbus) | 32-bit float, little-endian |
-| 21 | 4 | VOC index (SEN54) / analog measurement (Modbus) | 32-bit float, little-endian |
-| 25 | 1 | Status | Bit 0 is the boot flag |
-
-With SEN54 selected (Device ID `1`), offsets 9, 13, 17, and 21 contain temperature, relative humidity, PM2.5, and VOC respectively. With Modbus RTU selected (Device ID `2`), offset 21 contains the converted analog register value (`raw * scale + offset`); the other three float fields are `-1.0`. If Modbus initialization or a register read fails, the value at offset 21 is also `-1.0`, and the transmitter sends the packet and retries on its normal cycle. A failed SEN54 read is logged and that cycle is skipped rather than transmitting a packet.
-
-The first successfully transmitted packet after startup has the boot flag set. Sequence numbers increment after successful transmissions.
-
-## Hardware
-
-- Heltec WiFi LoRa 32 V3 and V4
-- ESP32-S3
-- SX1262 LoRa transceiver
-- SEN54 environmental sensor OR Modbus RTU analog sensor and RS-485 transceiver
-- SSD1306 128×64 OLED
-
-## User Settings
-
-Choose the sensor with `idf.py menuconfig`, then build with `idf.py build`. The `sdkconfig` file stores the selection for the local build. Flash only after confirming the sensor selection, wiring, and gateway configuration.
-
-The Sensor type option is present in the menuconfig generated for this workspace. It appears as a top-level item just after “Partition Table”—it isn’t inside Application Manager or Component config. In the menu, move down to Sensor type, press Enter, choose SEN54 or Modbus RTU, then save with S. If it’s hard to locate, press / in menuconfig and search for SENSOR_TYPE_MODBUS
-
-- Firmware revision and date: `FIRMWARE_REVISION` and `FIRMWARE_DATE` in [main/main.c](main/main.c).
-- Sensor selection and Device ID: choose the sensor in menuconfig. SEN54 uses ID `1`; Modbus RTU uses ID `2`.
-- Transmission interval: `TRANSMIT_PERIOD_MS` in [main/main.c](main/main.c), in milliseconds.
-- LoRa frequency and transmit power: `LORA_FREQUENCY_HZ` and `LORA_TX_POWER_DBM` in [main/lora_sx1262.h](main/lora_sx1262.h). The gateway and regional radio configuration must use a compatible frequency.
-- LoRa modulation: `LORA_BANDWIDTH`, `LORA_SPREADING_FACTOR`, `LORA_CODING_RATE`, and `LORA_PREAMBLE_LENGTH` in [main/lora_sx1262.h](main/lora_sx1262.h). These settings must match the gateway.
-- Packet format: `TELEMETRY_PACKET_VERSION` and `TELEMETRY_PACKET_LEN` in [main/telemetry_packet.h](main/telemetry_packet.h). Changes require corresponding gateway updates.
-- OLED I2C address and speed: `OLED_ADDRESS` and `OLED_I2C_FREQUENCY_HZ` in [main/display.h](main/display.h).
-- Board radio/FEM, VEXT, and SPI pin mappings: [main/lora_sx1262.c](main/lora_sx1262.c).
-
-Hardware pin mappings are defined in [main/lora_sx1262.c](main/lora_sx1262.c), [main/modbus_sensor.c](main/modbus_sensor.c), and [main/display.c](main/display.c).
-
-## Development Status
-
-The Modbus RTU transmitter and LoRa BACnet gateway have been tested as a complete wireless link.
-
-The SEN54 configuration preserves the original sensor acquisition and telemetry behavior. Both configurations use the same 26-byte packet format and 2-second transmission interval, with sensor-specific measurement handling as described above.
+Requires ESP-IDF 6.0.2 and the dependencies declared in
+`main/idf_component.yml`. Configure the ESP32-S3 target and project settings,
+then build with the normal ESP-IDF project workflow. Building does not flash
+the device.
