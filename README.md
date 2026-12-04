@@ -5,6 +5,20 @@ as BACnet objects over BACnet/IP on Wi-Fi and BACnet MS/TP on an independent
 RS-485 bus. The BACnet stack and gateway services are based on
 [ESP32-MODBUS-Bacnet-Gateway](https://github.com/MGuerrero31416/ESP32-MODBUS-Bacnet-Gateway).
 
+## Verified status
+
+This project is verified as of 2026-12-04:
+
+- Modbus RTU polling is functional.
+- BACnet MS/TP communication is functional on the independent RS-485 trunk.
+- BACnet/IP communication over Wi-Fi is functional.
+- Modbus, BACnet MS/TP, and BACnet/IP can operate concurrently.
+
+The configured verification setup uses Modbus unit 1 on UART1, a separate
+BACnet MS/TP device on UART2, and BACnet device instance 55534. Keep the
+network, MS/TP trunk, Modbus slave, and mapping settings coordinated when
+deploying to another installation.
+
 ## Default points
 
 The starter mappings read Modbus unit 1, input registers 0 through 3
@@ -28,37 +42,31 @@ available, the header shows `Modbus offline`.
 Copy `main/User_Private_Settings.example.h` to
 `main/User_Private_Settings.h` and set the Wi-Fi SSID and password. The private
 file is ignored by Git. Replace the example credentials before first boot;
-BACnet/IP requires a successful Wi-Fi connection. BACnet/IP is enabled and
-MS/TP is disabled in the current Board A isolation-test configuration. Enable
-MS/TP with `USER_ENABLE_BACNET_MSTP` after wiring and configuring its bus. Wi-Fi
+BACnet/IP requires a successful Wi-Fi connection. BACnet/IP and MS/TP are
+enabled with `USER_ENABLE_BACNET_IP` and `USER_ENABLE_BACNET_MSTP`. Wi-Fi
 uses the static IPv4 settings in `main/User_Settings.c` by default; set
 `USER_WIFI_USE_STATIC_IP` to `false` to use DHCP. Set a unique BACnet device
 instance and MS/TP MAC address for the installation. BBMD registration is
 disabled until `USER_ENABLE_BBMD` and the BBMD address are configured.
 
-## Serial wiring (Board A Modbus isolation test)
+## Serial wiring (dual-bus configuration)
 
 | Bus | UART | TX | RX | RS-485 DE + /RE |
 |---|---:|---:|---:|---:|
 | Modbus RTU (Board A) | 1 | GPIO4 | GPIO6 | GPIO5 |
-| BACnet MS/TP (disabled) | 2 | GPIO47 | GPIO48 | GPIO1 |
+| BACnet MS/TP (Board B) | 2 | GPIO47 | GPIO48 | GPIO1 |
 
-This temporary test sets Modbus to the known-working Board A in `sdkconfig`
-and `sdkconfig.defaults`, and sets `USER_ENABLE_BACNET_MSTP=false` in
-`main/User_Settings.c`. BACnet/IP stays enabled. UART numbers, baud rates,
-device instance, and MS/TP MAC are unchanged.
+This configuration assigns separate pins to the two buses in `sdkconfig`
+and `sdkconfig.defaults`. `USER_ENABLE_BACNET_MSTP` in
+`main/User_Settings.c` is true. BACnet/IP stays enabled. UART numbers, baud
+rates, device instance, and MS/TP MAC are unchanged.
 
-With power off, disconnect the NAE trunk from Board A (GPIO4/6/5), then move
-the PowerHud slave simulator's A/B and reference-ground connection from Board
-B to Board A. Do not join the NAE trunk and Modbus bus. No desoldering or
-ESP32-side rewiring is needed. Leave PowerHud at unit 1, 9600 baud, 8N1 with
-input registers 0 through 3. NAE communication is unavailable during this test.
-
-To restore the last working NAE configuration after testing, set Modbus back
-to TX47/RX48/DE1 and MS/TP to TX4/RX6/DE5 in both configuration files, set
-`USER_ENABLE_BACNET_MSTP=true`, and reconnect the external buses with power
-off. Preserve the A/B orientation that worked with the NAE. The menuconfig
-defaults in `main/Kconfig.projbuild` retain the original, pre-swap assignments.
+With power off, connect Board A DI to GPIO4, divided RO to GPIO6, and joined
+DE+/RE to GPIO5. Connect Board B DI to GPIO47, divided RO to GPIO48, and joined
+DE+/RE to GPIO1. Connect the Modbus bus to Board A and the NAE trunk to Board B,
+preserving the A/B polarity that worked on each bus. Do not join the two buses.
+Remove any GPIO47-to-GPIO48 loopback jumper.
+Leave PowerHud at unit 1, 9600 baud, 8N1 with input registers 0 through 3.
 
 Use separate RS-485 transceivers for the two buses. The OLED remains on I2C0
 (SDA GPIO17, SCL GPIO18, reset GPIO21, power GPIO36). Change UART and GPIO
@@ -66,7 +74,7 @@ assignments under `Modbus BACnet Gateway` in `idf.py menuconfig` if your board
 uses different pins. Confirm the selected pins are available on the specific
 ESP32-S3 module and are not reserved for flash, PSRAM, USB, or other hardware.
 Existing `sdkconfig` files retain their configured values when defaults change;
-confirm all six GPIO settings match the isolation-test table above before flashing.
+confirm all six GPIO settings match the table above before flashing.
 
 The default Modbus format is 9600 baud, 8N1, unit 1, input register 0. The
 default MS/TP settings are 38400 baud, MAC 34, Max Master 126, and four Max Info
@@ -102,8 +110,14 @@ received Poll For Master frames, and lost tokens. Each interval also logs up to
 32 received UART bytes in hexadecimal. If repeated samples have no `55 FF`
 preamble, discovery/queue changes alone cannot resolve the reception problem:
 verify the actual trunk baud rate, A/B polarity, transceiver supply/logic
-levels, ground, and the configured MS/TP RX signal. MS/TP is disabled for the
-current Board A test; these diagnostics apply when it is re-enabled.
+levels, ground, and the configured MS/TP RX signal.
+
+For stale NAE values with healthy Modbus and MS/TP traffic, the `bacnet_cov`
+logs show subscription acceptance/rejection and successfully queued COV
+notifications, including the originating link and object type/instance.
+`link=mstp object=0:1` identifies Analog Input 1 on MS/TP. Queued notifications
+are not proof of receipt by the NAE. Subscriptions are held in RAM and cleared
+at gateway restart; this gateway does not restore them from NVS.
 
 All-zero RX samples with one received byte per transmitted frame strongly
 suggest local direction-switching artefacts rather than valid trunk traffic.

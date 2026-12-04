@@ -9,6 +9,9 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#ifdef ESP_PLATFORM
+#include "esp_log.h"
+#endif
 /* BACnet Stack defines - first */
 #include "bacnet/bacdef.h"
 /* BACnet Stack API */
@@ -68,6 +71,35 @@ static BACNET_COV_SUBSCRIPTION COV_Subscriptions[MAX_COV_SUBCRIPTIONS];
 #define MAX_COV_ADDRESSES 16
 #endif
 static BACNET_COV_ADDRESS COV_Addresses[MAX_COV_ADDRESSES];
+
+#ifdef ESP_PLATFORM
+static void cov_log_subscription_result(
+    const BACNET_SUBSCRIBE_COV_DATA *data,
+    bool error,
+    int bytes_sent)
+{
+    if (error || bytes_sent <= 0) {
+        ESP_LOGW(
+            "bacnet_cov",
+            "Subscription failed: link=%s object=%u:%lu error=%u:%u queued=%d",
+            datalink_name(),
+            (unsigned)data->monitoredObjectIdentifier.type,
+            (unsigned long)data->monitoredObjectIdentifier.instance,
+            (unsigned)data->error_class, (unsigned)data->error_code, bytes_sent);
+    } else {
+        ESP_LOGI(
+            "bacnet_cov",
+            "Subscription %s: link=%s object=%u:%lu process=%lu confirmed=%u lifetime=%lu reply_queued=%d",
+            data->cancellationRequest ? "cancelled" : "accepted",
+            datalink_name(),
+            (unsigned)data->monitoredObjectIdentifier.type,
+            (unsigned long)data->monitoredObjectIdentifier.instance,
+            (unsigned long)data->subscriberProcessIdentifier,
+            (unsigned)data->issueConfirmedNotifications,
+            (unsigned long)data->lifetime, bytes_sent);
+    }
+}
+#endif
 
 /**
  * Gets the address from the list of COV addresses
@@ -532,6 +564,17 @@ static bool cov_send_request(
         dest, &npdu_data, &Handler_Transmit_Buffer[0], pdu_len);
     if (bytes_sent > 0) {
         status = true;
+#ifdef ESP_PLATFORM
+        ESP_LOGI(
+            "bacnet_cov",
+            "Notification queued: link=%s object=%u:%lu process=%lu confirmed=%u invoke=%u bytes=%d",
+            datalink_name(),
+            (unsigned)cov_data.monitoredObjectIdentifier.type,
+            (unsigned long)cov_data.monitoredObjectIdentifier.instance,
+            (unsigned long)cov_data.subscriberProcessIdentifier,
+            (unsigned)cov_subscription->flag.issueConfirmedNotifications,
+            (unsigned)invoke_id, bytes_sent);
+#endif
 #if PRINT_ENABLED
         debug_fprintf(stderr, "COVnotification: Sent!\n");
 #endif
@@ -898,6 +941,9 @@ void handler_cov_subscribe(
     pdu_len = npdu_len + apdu_len;
     bytes_sent = datalink_send_pdu(
         src, &npdu_data, &Handler_Transmit_Buffer[0], pdu_len);
+#ifdef ESP_PLATFORM
+    cov_log_subscription_result(&cov_data, error, bytes_sent);
+#endif
     if (bytes_sent <= 0) {
         debug_perror("SubscribeCOV: Failed to send PDU");
     }
@@ -990,6 +1036,9 @@ void handler_cov_subscribe_property(
     pdu_len = npdu_len + apdu_len;
     bytes_sent = datalink_send_pdu(
         src, &npdu_data, &Handler_Transmit_Buffer[0], pdu_len);
+#ifdef ESP_PLATFORM
+    cov_log_subscription_result(&cov_data, error, bytes_sent);
+#endif
     if (bytes_sent <= 0) {
         debug_perror("SubscribeCOVProperty: Failed to send PDU");
     }

@@ -14,7 +14,7 @@
 #endif
 
 const bool USER_ENABLE_BACNET_IP = true;
-const bool USER_ENABLE_BACNET_MSTP = false;
+const bool USER_ENABLE_BACNET_MSTP = true;
 const bool USER_ENABLE_BBMD = false;
 const bool USER_WIFI_USE_STATIC_IP = true;
 const char USER_WIFI_STATIC_IP_ADDR[] = "10.120.245.96";
