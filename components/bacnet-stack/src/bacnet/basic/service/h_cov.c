@@ -11,6 +11,7 @@
 #include <string.h>
 #ifdef ESP_PLATFORM
 #include "esp_log.h"
+#include "nvs.h"
 #endif
 /* BACnet Stack defines - first */
 #include "bacnet/bacdef.h"
@@ -71,6 +72,145 @@ static BACNET_COV_SUBSCRIPTION COV_Subscriptions[MAX_COV_SUBCRIPTIONS];
 #define MAX_COV_ADDRESSES 16
 #endif
 static BACNET_COV_ADDRESS COV_Addresses[MAX_COV_ADDRESSES];
+
+#ifdef ESP_PLATFORM
+#define COV_NVS_NAMESPACE "gw_cov"
+#define COV_NVS_KEY "subscriptions"
+#define COV_PERSIST_MAGIC UINT32_C(0x434F5631)
+#define COV_PERSIST_VERSION 1U
+#define COV_CHECKPOINT_SECONDS 60U
+
+typedef struct {
+    BACNET_ADDRESS destination;
+    uint32_t object_instance;
+    uint32_t process_identifier;
+    uint32_t lifetime;
+    uint16_t object_type;
+    uint8_t link; /* 1 = MS/TP, 2 = BACnet/IP */
+    uint8_t confirmed;
+} cov_persist_record_t;
+
+typedef struct {
+    uint32_t magic;
+    uint32_t device_instance;
+    uint16_t version;
+    uint16_t count;
+    cov_persist_record_t records[MAX_COV_SUBCRIPTIONS];
+} cov_persist_blob_t;
+
+static cov_persist_blob_t COV_Persist_Buffer;
+static bool COV_Persist_Dirty;
+static uint32_t COV_Checkpoint_Elapsed;
+
+static bool cov_persist_save(void)
+{
+    cov_persist_blob_t *blob = &COV_Persist_Buffer;
+    memset(blob, 0, sizeof(*blob));
+    blob->magic = COV_PERSIST_MAGIC;
+    blob->version = COV_PERSIST_VERSION;
+    blob->device_instance = Device_Object_Instance_Number();
+
+    for (unsigned i = 0; i < MAX_COV_SUBCRIPTIONS; i++) {
+        const BACNET_COV_SUBSCRIPTION *sub = &COV_Subscriptions[i];
+        if (!sub->flag.valid) {
+            continue;
+        }
+        if (sub->dest_index >= MAX_COV_ADDRESSES ||
+            !COV_Addresses[sub->dest_index].valid) {
+            ESP_LOGE("bacnet_cov", "Cannot save subscription with invalid destination");
+            return false;
+        }
+        const BACNET_COV_ADDRESS *address = &COV_Addresses[sub->dest_index];
+        cov_persist_record_t *record = &blob->records[blob->count++];
+#if defined(BACDL_MULTIPLE)
+        const char *link = address->datalink;
+#else
+        const char *link = datalink_name();
+#endif
+        if (strcmp(link, "mstp") == 0) {
+            record->link = 1;
+        } else if (strcmp(link, "bip") == 0) {
+            record->link = 2;
+        } else {
+            ESP_LOGE("bacnet_cov", "Cannot save unsupported COV link: %s", link);
+            return false;
+        }
+        bacnet_address_copy(&record->destination, &address->dest);
+        record->object_type = sub->monitoredObjectIdentifier.type;
+        record->object_instance = sub->monitoredObjectIdentifier.instance;
+        record->process_identifier = sub->subscriberProcessIdentifier;
+        record->lifetime = sub->lifetime;
+        record->confirmed = sub->flag.issueConfirmedNotifications;
+    }
+
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open(COV_NVS_NAMESPACE, NVS_READWRITE, &handle);
+    if (err == ESP_OK) {
+        if (blob->count) {
+            size_t length = offsetof(cov_persist_blob_t, records) +
+                blob->count * sizeof(blob->records[0]);
+            err = nvs_set_blob(handle, COV_NVS_KEY, blob, length);
+        } else {
+            err = nvs_erase_key(handle, COV_NVS_KEY);
+            if (err == ESP_ERR_NVS_NOT_FOUND) {
+                err = ESP_OK;
+            }
+        }
+        if (err == ESP_OK) {
+            err = nvs_commit(handle);
+        }
+        nvs_close(handle);
+    }
+    if (err != ESP_OK) {
+        ESP_LOGE("bacnet_cov", "COV save failed: %s", esp_err_to_name(err));
+        return false;
+    }
+    COV_Persist_Dirty = false;
+    ESP_LOGD("bacnet_cov", "Saved %u COV subscriptions", (unsigned)blob->count);
+    return true;
+}
+
+static void cov_persist_changed(void)
+{
+    COV_Persist_Dirty = true;
+    COV_Checkpoint_Elapsed = 0;
+    cov_persist_save();
+}
+#endif
+
+void handler_cov_log_diagnostics(void)
+{
+#ifdef ESP_PLATFORM
+    unsigned active = 0;
+    unsigned mstp = 0;
+    unsigned bip = 0;
+    unsigned pending = 0;
+    unsigned inflight = 0;
+
+    for (unsigned i = 0; i < MAX_COV_SUBCRIPTIONS; i++) {
+        const BACNET_COV_SUBSCRIPTION *sub = &COV_Subscriptions[i];
+        if (!sub->flag.valid) {
+            continue;
+        }
+        active++;
+        pending += sub->flag.send_requested ? 1U : 0U;
+        inflight += sub->invokeID ? 1U : 0U;
+#if defined(BACDL_MULTIPLE)
+        if (sub->dest_index < MAX_COV_ADDRESSES &&
+            COV_Addresses[sub->dest_index].valid) {
+            const char *link = COV_Addresses[sub->dest_index].datalink;
+            mstp += strcmp(link, "mstp") == 0 ? 1U : 0U;
+            bip += strcmp(link, "bip") == 0 ? 1U : 0U;
+        }
+#endif
+    }
+    ESP_LOGI(
+        "bacnet_cov",
+        "COV state: active=%u mstp=%u bip=%u pending=%u inflight=%u free_transactions=%u",
+        active, mstp, bip, pending, inflight,
+        (unsigned)tsm_transaction_idle_count());
+#endif
+}
 
 #ifdef ESP_PLATFORM
 static void cov_log_subscription_result(
@@ -200,6 +340,93 @@ static int cov_address_add(const BACNET_ADDRESS *dest)
 
     return index;
 }
+
+#ifdef ESP_PLATFORM
+bool handler_cov_restore_subscriptions(bool bip_enabled, bool mstp_enabled)
+{
+    cov_persist_blob_t *blob = &COV_Persist_Buffer;
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open(COV_NVS_NAMESPACE, NVS_READONLY, &handle);
+    if (err == ESP_ERR_NVS_NOT_FOUND) {
+        ESP_LOGI("bacnet_cov", "No saved COV subscriptions; awaiting subscriber");
+        return true;
+    }
+    if (err != ESP_OK) {
+        ESP_LOGE("bacnet_cov", "Cannot open COV storage: %s", esp_err_to_name(err));
+        return false;
+    }
+    size_t length = sizeof(*blob);
+    memset(blob, 0, sizeof(*blob));
+    err = nvs_get_blob(handle, COV_NVS_KEY, blob, &length);
+    nvs_close(handle);
+    if (err == ESP_ERR_NVS_NOT_FOUND) {
+        ESP_LOGI("bacnet_cov", "No saved COV subscriptions; awaiting subscriber");
+        return true;
+    }
+    if (err != ESP_OK) {
+        ESP_LOGE("bacnet_cov", "COV restore failed: %s", esp_err_to_name(err));
+        return false;
+    }
+    if (length < offsetof(cov_persist_blob_t, records) ||
+        blob->magic != COV_PERSIST_MAGIC ||
+        blob->version != COV_PERSIST_VERSION ||
+        blob->count > MAX_COV_SUBCRIPTIONS ||
+        length != offsetof(cov_persist_blob_t, records) +
+            blob->count * sizeof(blob->records[0])) {
+        ESP_LOGE("bacnet_cov", "Invalid saved COV subscription data");
+        return false;
+    }
+    if (blob->device_instance != Device_Object_Instance_Number()) {
+        ESP_LOGW("bacnet_cov", "Saved COV device identity differs; subscriptions not restored");
+        return false;
+    }
+    for (unsigned i = 0; i < blob->count; i++) {
+        const cov_persist_record_t *record = &blob->records[i];
+        if ((record->link != 1 && record->link != 2) ||
+            record->confirmed > 1 ||
+            record->destination.mac_len != (record->link == 1 ? 1 : 6) ||
+            record->destination.len > MAX_MAC_LEN ||
+            record->object_type > BACNET_MAX_OBJECT ||
+            record->object_instance > BACNET_MAX_INSTANCE) {
+            ESP_LOGE("bacnet_cov", "Invalid saved COV record %u", i);
+            return false;
+        }
+    }
+
+    unsigned restored = 0;
+    const char *previous_link = datalink_name();
+    for (unsigned i = 0; i < blob->count; i++) {
+        const cov_persist_record_t *record = &blob->records[i];
+        if ((record->link == 1 && !mstp_enabled) ||
+            (record->link == 2 && !bip_enabled) ||
+            !Device_Valid_Object_Id(record->object_type, record->object_instance) ||
+            !Device_Value_List_Supported(record->object_type)) {
+            ESP_LOGW("bacnet_cov", "Skipping disabled link or removed object in COV record %u", i);
+            continue;
+        }
+        datalink_set(record->link == 1 ? "mstp" : "bip");
+        int destination = cov_address_add(&record->destination);
+        if (destination < 0) {
+            datalink_set(previous_link);
+            ESP_LOGE("bacnet_cov", "No destination slots for COV restore");
+            return false;
+        }
+        BACNET_COV_SUBSCRIPTION *sub = &COV_Subscriptions[restored++];
+        sub->dest_index = (unsigned)destination;
+        sub->monitoredObjectIdentifier.type = record->object_type;
+        sub->monitoredObjectIdentifier.instance = record->object_instance;
+        sub->subscriberProcessIdentifier = record->process_identifier;
+        sub->lifetime = record->lifetime;
+        sub->invokeID = 0;
+        sub->flag.valid = true;
+        sub->flag.issueConfirmedNotifications = record->confirmed;
+        sub->flag.send_requested = true;
+    }
+    datalink_set(previous_link);
+    ESP_LOGI("bacnet_cov", "Restored %u COV subscriptions from NVS", restored);
+    return true;
+}
+#endif
 
 /*
 BACnetCOVSubscription ::= SEQUENCE {
@@ -363,6 +590,10 @@ void handler_cov_init(void)
 {
     unsigned index = 0;
 
+#ifdef ESP_PLATFORM
+    COV_Persist_Dirty = false;
+    COV_Checkpoint_Elapsed = 0;
+#endif
     for (index = 0; index < MAX_COV_SUBCRIPTIONS; index++) {
         /* initialize with invalid COV address */
         COV_Subscriptions[index].flag.valid = false;
@@ -485,6 +716,11 @@ static bool cov_list_subscribe(
         }
     }
 
+    if (found) {
+#ifdef ESP_PLATFORM
+        cov_persist_changed();
+#endif
+    }
     return found;
 }
 
@@ -562,6 +798,17 @@ static bool cov_send_request(
     }
     bytes_sent = datalink_send_pdu(
         dest, &npdu_data, &Handler_Transmit_Buffer[0], pdu_len);
+#ifdef ESP_PLATFORM
+    if (bytes_sent <= 0) {
+        ESP_LOGW(
+            "bacnet_cov",
+            "Notification enqueue failed: link=%s object=%u:%lu invoke=%u",
+            datalink_name(),
+            (unsigned)cov_data.monitoredObjectIdentifier.type,
+            (unsigned long)cov_data.monitoredObjectIdentifier.instance,
+            (unsigned)invoke_id);
+    }
+#endif
     if (bytes_sent > 0) {
         status = true;
 #ifdef ESP_PLATFORM
@@ -602,6 +849,14 @@ static void cov_lifetime_expiration_handler(
             COV_Subscriptions[index].lifetime = 0;
         }
         if (COV_Subscriptions[index].lifetime == 0) {
+#ifdef ESP_PLATFORM
+            ESP_LOGW(
+                "bacnet_cov",
+                "Subscription expired: object=%u:%lu process=%lu",
+                (unsigned)COV_Subscriptions[index].monitoredObjectIdentifier.type,
+                (unsigned long)COV_Subscriptions[index].monitoredObjectIdentifier.instance,
+                (unsigned long)COV_Subscriptions[index].subscriberProcessIdentifier);
+#endif
             /* expire the subscription */
 #if PRINT_ENABLED
             debug_fprintf(
@@ -651,6 +906,9 @@ void handler_cov_timer_seconds(uint32_t elapsed_seconds)
 {
     unsigned index = 0;
     uint32_t lifetime_seconds = 0;
+#ifdef ESP_PLATFORM
+    bool expired = false;
+#endif
 
     if (elapsed_seconds) {
         /* handle the subscription timeouts */
@@ -661,10 +919,26 @@ void handler_cov_timer_seconds(uint32_t elapsed_seconds)
                     /* only expire COV with definite lifetimes */
                     cov_lifetime_expiration_handler(
                         index, elapsed_seconds, lifetime_seconds);
+#ifdef ESP_PLATFORM
+                    COV_Persist_Dirty = true;
+                    expired = expired || !COV_Subscriptions[index].flag.valid;
+#endif
                 }
             }
         }
     }
+#ifdef ESP_PLATFORM
+    if (elapsed_seconds >= COV_CHECKPOINT_SECONDS - COV_Checkpoint_Elapsed) {
+        COV_Checkpoint_Elapsed = COV_CHECKPOINT_SECONDS;
+    } else {
+        COV_Checkpoint_Elapsed += elapsed_seconds;
+    }
+    if (expired ||
+        (COV_Persist_Dirty && COV_Checkpoint_Elapsed >= COV_CHECKPOINT_SECONDS)) {
+        COV_Checkpoint_Elapsed = 0;
+        cov_persist_save();
+    }
+#endif
 }
 
 bool handler_cov_fsm(void)
@@ -735,6 +1009,14 @@ bool handler_cov_fsm(void)
                     COV_Subscriptions[index].invokeID = 0;
                 } else if (tsm_invoke_id_failed(
                                COV_Subscriptions[index].invokeID)) {
+#ifdef ESP_PLATFORM
+                    ESP_LOGW(
+                        "bacnet_cov",
+                        "Notification confirmation failed: object=%u:%lu invoke=%u",
+                        (unsigned)COV_Subscriptions[index].monitoredObjectIdentifier.type,
+                        (unsigned long)COV_Subscriptions[index].monitoredObjectIdentifier.instance,
+                        (unsigned)COV_Subscriptions[index].invokeID);
+#endif
                     tsm_free_invoke_id(COV_Subscriptions[index].invokeID);
                     COV_Subscriptions[index].invokeID = 0;
                 }

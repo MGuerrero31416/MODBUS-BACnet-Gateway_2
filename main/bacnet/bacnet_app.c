@@ -435,6 +435,9 @@ esp_err_t bacnet_app_init(
     if (err != ESP_OK) {
         return err;
     }
+    if (!handler_cov_restore_subscriptions(s_bip_ready, s_mstp_ready)) {
+        ESP_LOGE(TAG, "COV restore incomplete; live subscriptions are required for missing entries");
+    }
 
     /* MS/TP announcements wait until the receive/core tasks are running. */
     if (s_bip_ready) {
@@ -703,6 +706,9 @@ void bacnet_app_reset_mstp_diagnostics(void)
         (unsigned long)statistics.poll_for_master_counter,
         (unsigned long)statistics.lost_token_counter);
     MSTP_RS485_Log_Rx_Sample();
+    bacnet_datalink_lock(s_datalink_mstp);
+    handler_cov_log_diagnostics();
+    bacnet_datalink_unlock();
     s_mstp_apdu_count = 0;
     s_mstp_rp_total = 0;
     s_mstp_wp_total = 0;

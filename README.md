@@ -7,12 +7,17 @@ RS-485 bus. The BACnet stack and gateway services are based on
 
 ## Verified status
 
-This project is verified as of 2026-12-04:
+The following operation is user-confirmed as of 2026-12-08:
 
 - Modbus RTU polling is functional.
 - BACnet MS/TP communication is functional on the independent RS-485 trunk.
 - BACnet/IP communication over Wi-Fi is functional.
 - Modbus, BACnet MS/TP, and BACnet/IP can operate concurrently.
+- The NAE discovers the four field points and updates their values.
+
+COV persistence passes the isolated host regression tests described below.
+Restoration after a gateway restart and long-duration stability still require
+hardware verification; the host tests do not establish either.
 
 The configured verification setup uses Modbus unit 1 on UART1, a separate
 BACnet MS/TP device on UART2, and BACnet device instance 55534. Keep the
@@ -83,7 +88,12 @@ match the LoRa-BACnet-Gateway model project; this gateway retains its own MAC
 and serial pins.
 
 The MS/TP outgoing queue has eight slots, separate from the four-frame
-per-token limit. As in the working model, startup I-Am broadcasts are deferred
+per-token limit. The shared stack advertises a 480-byte maximum APDU on both
+MS/TP and BACnet/IP, rather than the multi-datalink default of 1476 bytes.
+This keeps local MS/TP requests and replies within the 512-byte UART frame
+buffers. BACnet/IP still supports the same objects and values, but clients may
+need smaller batches for large ReadPropertyMultiple requests. Segmentation is
+not supported. As in the working model, startup I-Am broadcasts are deferred
 until runtime tasks are active, then repeated every five seconds during the
 first minute and every minute thereafter. A randomized restart sequence marks
 each boot. UART FIFO/idle thresholds use the driver defaults and DE stays high
@@ -116,8 +126,34 @@ For stale NAE values with healthy Modbus and MS/TP traffic, the `bacnet_cov`
 logs show subscription acceptance/rejection and successfully queued COV
 notifications, including the originating link and object type/instance.
 `link=mstp object=0:1` identifies Analog Input 1 on MS/TP. Queued notifications
-are not proof of receipt by the NAE. Subscriptions are held in RAM and cleared
-at gateway restart; this gateway does not restore them from NVS.
+are not proof of receipt by the NAE.
+
+COV subscriptions are saved in NVS on acceptance, renewal, cancellation, and
+expiry. Remaining lifetimes are checkpointed every 60 seconds, not on every
+value change. After objects are created at startup, saved subscriptions for
+enabled links and existing objects are restored with their original recipient,
+process identifier, transport, and confirmed/unconfirmed mode. A fresh
+notification is requested; in-flight transactions are not restored.
+
+The saved remaining lifetime resumes after restart; time powered off does not
+count. A sudden reset can also lose up to 60 seconds of lifetime countdown.
+Lifetime zero retains its BACnet meaning of an indefinite subscription.
+Saved data is versioned and bound to the gateway device instance. Storage
+errors and invalid records are logged explicitly. Erasing NVS (including
+`USER_OVERRIDE_NVS_ON_FLASH`) removes saved subscriptions. One real subscription
+must first be received from the NAE; persistence cannot reconstruct an empty
+subscription table or prevent expiry when a subscriber does not renew.
+
+Host-only persistence tests are in `tests/cov_persistence`. On Windows, set
+`ZIG` to a Zig compiler (or `CLANG` to a host-capable Clang) and `LLD` to
+`lld.exe`, then run `python tests\cov_persistence\run.py`. The runner compiles
+the COV service with mocked storage/protocol dependencies into a temporary
+host DLL; it does not build firmware or access serial ports.
+
+Every 30 seconds, `COV state` reports active subscriptions by link, pending
+notifications, in-flight confirmations, and free transactions. Subscription
+expiry, notification enqueue failures, and exhausted confirmation retries
+are logged explicitly.
 
 All-zero RX samples with one received byte per transmitted frame strongly
 suggest local direction-switching artefacts rather than valid trunk traffic.

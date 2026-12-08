@@ -61,6 +61,8 @@ idf_component_register(
         "src"
     REQUIRES
         freertos lwip esp_wifi esp_netif esp_timer esp_driver_gpio
+    PRIV_REQUIRES
+        nvs_flash
 )
 
 # Define BACnet/IP as the datalink layer
@@ -68,5 +70,7 @@ target_compile_definitions(${COMPONENT_LIB} PUBLIC
     BACDL_BIP=1
     BACDL_MSTP=1
     BACDL_MULTIPLE=1
+    # Keep the advertised APDU within the legacy MS/TP frame capacity.
+    MAX_APDU=480
     DLMSTP_MAX_INFO_FRAMES=8
 )
