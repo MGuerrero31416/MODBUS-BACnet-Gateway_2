@@ -41,6 +41,8 @@ BACNET_STACK_EXPORT
 void handler_cov_timer_seconds(uint32_t elapsed_seconds);
 BACNET_STACK_EXPORT
 void handler_cov_init(void);
+BACNET_STACK_EXPORT
+void handler_cov_notification_failed(const BACNET_ADDRESS *src, uint8_t invoke_id);
 #ifdef ESP_PLATFORM
 BACNET_STACK_EXPORT
 bool handler_cov_restore_subscriptions(bool bip_enabled, bool mstp_enabled);

@@ -5,6 +5,7 @@
 #include "esp_log.h"
 #include "esp_event.h"
 #include "esp_wifi.h"
+#include "esp_wifi_default.h"
 #include "esp_netif.h"
 #include "nvs.h"
 #include "User_Settings.h"
@@ -148,35 +149,49 @@ static void wifi_event_handler(void *arg,
 }
 
 /* Simple Wi-Fi setup (blocking until connected) */
-void wifi_init_sta(void)
+esp_err_t wifi_init_sta(void)
 {
     /* Initialize networking stack (only call once in app_main context) */
     /* esp_netif_init() and esp_event_loop_create_default() should be called before this */
     s_wifi_event_group = xEventGroupCreate();
+    if (!s_wifi_event_group) {
+        return ESP_ERR_NO_MEM;
+    }
     s_ip_logged = false;
 
-    esp_netif_create_default_wifi_sta();
+    esp_netif_t *esp_netif = esp_netif_create_default_wifi_sta();
+    esp_event_handler_instance_t wifi_event_instance = NULL;
+    esp_event_handler_instance_t ip_event_instance = NULL;
+    bool wifi_initialized = false;
+    bool wifi_started = false;
+    esp_err_t err = ESP_ERR_NO_MEM;
+    if (!esp_netif) {
+        goto failed;
+    }
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
-    esp_wifi_init(&cfg);
-    esp_wifi_set_storage(WIFI_STORAGE_RAM);
+    err = esp_wifi_init(&cfg);
+    if (err != ESP_OK) goto failed;
+    wifi_initialized = true;
+    err = esp_wifi_set_storage(WIFI_STORAGE_RAM);
+    if (err != ESP_OK) goto failed;
 
-    esp_event_handler_instance_t wifi_event_instance;
-    esp_event_handler_instance_t ip_event_instance;
-    esp_event_handler_instance_register(WIFI_EVENT,
+    err = esp_event_handler_instance_register(WIFI_EVENT,
                                         ESP_EVENT_ANY_ID,
                                         &wifi_event_handler,
                                         NULL,
                                         &wifi_event_instance);
-    esp_event_handler_instance_register(IP_EVENT,
+    if (err != ESP_OK) goto failed;
+    err = esp_event_handler_instance_register(IP_EVENT,
                                         IP_EVENT_STA_GOT_IP,
                                         &wifi_event_handler,
                                         NULL,
                                         &ip_event_instance);
+    if (err != ESP_OK) goto failed;
     ESP_LOGI(TAG, "WiFi event hooks registered (WIFI_EVENT, IP_EVENT_STA_GOT_IP)");
 
-    esp_netif_t *esp_netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
     if (USER_WIFI_USE_STATIC_IP && esp_netif) {
-        esp_netif_dhcpc_stop(esp_netif);
+        err = esp_netif_dhcpc_stop(esp_netif);
+        if (err != ESP_OK && err != ESP_ERR_ESP_NETIF_DHCP_ALREADY_STOPPED) goto failed;
         esp_netif_ip_info_t ip_info = {0};
         ip4_addr_t ip4 = {0};
         if (ip4addr_aton(USER_WIFI_STATIC_IP_ADDR, &ip4)) {
@@ -188,7 +203,8 @@ void wifi_init_sta(void)
         if (ip4addr_aton(USER_WIFI_STATIC_IP_NETMASK, &ip4)) {
             ip_info.netmask.addr = ip4.addr;
         }
-        esp_netif_set_ip_info(esp_netif, &ip_info);
+        err = esp_netif_set_ip_info(esp_netif, &ip_info);
+        if (err != ESP_OK) goto failed;
         ESP_LOGI(TAG, "Using static IP %s", USER_WIFI_STATIC_IP_ADDR);
     }
 
@@ -201,13 +217,19 @@ void wifi_init_sta(void)
     wifi_set_default_credentials(wifi_ssid, wifi_password);
 #endif
 
-    esp_wifi_set_mode(WIFI_MODE_STA);
-    ESP_ERROR_CHECK(wifi_apply_credentials(wifi_ssid, wifi_password));
-    esp_wifi_start();
-    esp_wifi_set_ps(WIFI_PS_NONE);   // disable modem sleep before connecting
+    err = esp_wifi_set_mode(WIFI_MODE_STA);
+    if (err != ESP_OK) goto failed;
+    err = wifi_apply_credentials(wifi_ssid, wifi_password);
+    if (err != ESP_OK) goto failed;
+    err = esp_wifi_start();
+    if (err != ESP_OK) goto failed;
+    wifi_started = true;
+    err = esp_wifi_set_ps(WIFI_PS_NONE);
+    if (err != ESP_OK) goto failed;
 
     ESP_LOGI(TAG, "Connecting to Wi-Fi %s ...", wifi_ssid);
-    esp_wifi_connect();
+    err = esp_wifi_connect();
+    if (err != ESP_OK) goto failed;
 
     EventBits_t bits = 0;
     if (s_wifi_event_group) {
@@ -221,6 +243,32 @@ void wifi_init_sta(void)
     if ((bits & WIFI_CONNECTED_BIT) == 0) {
         ESP_LOGW(TAG, "WiFi connection timeout - proceeding anyway");
     }
+    return ESP_OK;
+
+failed:
+    ESP_LOGE(TAG, "WiFi initialization failed: %s", esp_err_to_name(err));
+    s_reconfiguring = true;
+    if (wifi_started) {
+        esp_err_t cleanup_err = esp_wifi_stop();
+        if (cleanup_err != ESP_OK) ESP_LOGE(TAG, "WiFi stop failed: %s", esp_err_to_name(cleanup_err));
+    }
+    if (ip_event_instance) {
+        esp_err_t cleanup_err = esp_event_handler_instance_unregister(IP_EVENT, IP_EVENT_STA_GOT_IP, ip_event_instance);
+        if (cleanup_err != ESP_OK) ESP_LOGE(TAG, "IP handler cleanup failed: %s", esp_err_to_name(cleanup_err));
+    }
+    if (wifi_event_instance) {
+        esp_err_t cleanup_err = esp_event_handler_instance_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID, wifi_event_instance);
+        if (cleanup_err != ESP_OK) ESP_LOGE(TAG, "WiFi handler cleanup failed: %s", esp_err_to_name(cleanup_err));
+    }
+    if (wifi_initialized) {
+        esp_err_t cleanup_err = esp_wifi_deinit();
+        if (cleanup_err != ESP_OK) ESP_LOGE(TAG, "WiFi cleanup failed: %s", esp_err_to_name(cleanup_err));
+    }
+    if (esp_netif) esp_netif_destroy_default_wifi(esp_netif);
+    vEventGroupDelete(s_wifi_event_group);
+    s_wifi_event_group = NULL;
+    s_reconfiguring = false;
+    return err;
 }
 
 int wifi_scan_get_results(

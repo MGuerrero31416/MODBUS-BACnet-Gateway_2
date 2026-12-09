@@ -9,6 +9,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stddef.h>
+#include <string.h>
 /* BACnet Stack defines - first */
 #include "bacnet/bacdef.h"
 /* BACnet Stack API */
@@ -294,6 +295,26 @@ bool tsm_get_transaction_pdu(
     }
 
     return found;
+}
+
+bool tsm_transaction_matches(uint8_t invokeID, const BACNET_ADDRESS *src)
+{
+    if (!invokeID || !src) {
+        return false;
+    }
+    uint8_t index = tsm_find_invokeID_index(invokeID);
+    if (index >= MAX_TSM_TRANSACTIONS ||
+        TSM_List[index].state != TSM_STATE_AWAIT_CONFIRMATION ||
+        !bacnet_address_same(src, &TSM_List[index].dest)) {
+        return false;
+    }
+#if defined(BACDL_MULTIPLE)
+    if (!TSM_Datalinks[index] ||
+        strcmp(TSM_Datalinks[index], datalink_name()) != 0) {
+        return false;
+    }
+#endif
+    return true;
 }
 
 /** Called once a millisecond or slower.

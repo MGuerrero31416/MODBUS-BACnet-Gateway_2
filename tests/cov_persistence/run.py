@@ -30,9 +30,9 @@ int strcmp(const char *, const char *);
     "esp_log.h": """#pragma once
 void test_log(int, const char *, const char *, ...);
 #define ESP_LOGE(...) test_log(1, __VA_ARGS__)
-#define ESP_LOGW(...) test_log(0, __VA_ARGS__)
-#define ESP_LOGI(...) test_log(0, __VA_ARGS__)
-#define ESP_LOGD(...) test_log(0, __VA_ARGS__)
+#define ESP_LOGW(...) test_log(2, __VA_ARGS__)
+#define ESP_LOGI(...) test_log(3, __VA_ARGS__)
+#define ESP_LOGD(...) test_log(4, __VA_ARGS__)
 """,
     "nvs.h": """#pragma once
 #include <stddef.h>
@@ -54,9 +54,14 @@ void nvs_close(nvs_handle_t);
 
 TESTS = [
     "test_restart_and_transport",
+    "test_distinct_ip_and_legacy_restore",
     "test_checkpoint_renew_cancel_expire",
     "test_invalid_data_and_disabled_links",
     "test_storage_failure_retry",
+    "test_confirmed_retry_and_reject",
+    "test_property_increment_rejected",
+    "test_unavailable_link_persistence",
+    "test_subscription_logging",
 ]
 
 with tempfile.TemporaryDirectory(prefix="cov-host-test-") as directory:
@@ -66,7 +71,7 @@ with tempfile.TemporaryDirectory(prefix="cov-host-test-") as directory:
     dll = work / "test.dll"
     obj = work / "test.obj"
     compiler = [ZIG, "cc"] if ZIG else [CLANG]
-    subprocess.run([
+    compile_options = [
         *compiler, "--target=x86_64-windows-gnu", "-std=c11", "-O2",
         "-ffreestanding", "-fno-builtin", "-fno-stack-protector", "-mno-stack-arg-probe",
         "-ffunction-sections", "-fdata-sections", "-Wall", "-Wextra", "-Werror",
@@ -75,24 +80,28 @@ with tempfile.TemporaryDirectory(prefix="cov-host-test-") as directory:
         "-DBACNET_STACK_STATIC_DEFINE",
         "-DPRINT_ENABLED=0", "-DMAX_COV_SUBCRIPTIONS=8", "-DMAX_COV_ADDRESSES=8",
         "-I", str(work), "-I", str(ROOT / "components" / "bacnet-stack" / "src"),
-        "-c", str(Path(__file__).with_name("test_cov_persistence.c")), "-o", str(obj),
-    ], check=True)
-    subprocess.run([
-        LLD, "-flavor", "link", "/dll", "/noentry", "/nodefaultlib",
-        "/opt:ref", f"/out:{dll}", str(obj),
-    ], check=True)
-    library = ctypes.CDLL(str(dll))
-    try:
-        for name in TESTS:
-            result = getattr(library, name)()
-            if result:
-                raise AssertionError(f"{name} failed at C source line {result}")
-            if library.test_unexpected_calls():
-                raise AssertionError(f"{name} called an unrelated protocol mock")
-            print(f"PASS {name}")
-    finally:
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel32.FreeLibrary.argtypes = [ctypes.c_void_p]
-        kernel32.FreeLibrary.restype = ctypes.c_int
-        if not kernel32.FreeLibrary(library._handle):
-            raise ctypes.WinError(ctypes.get_last_error())
+    ]
+    for source, tests in (("test_cov_persistence.c", TESTS),
+                          ("test_negative_responses.c", ["test_negative_responses"])):
+        subprocess.run([
+            *compile_options, "-c", str(Path(__file__).with_name(source)), "-o", str(obj),
+        ], check=True)
+        subprocess.run([
+            LLD, "-flavor", "link", "/dll", "/noentry", "/nodefaultlib",
+            "/opt:ref", f"/out:{dll}", str(obj),
+        ], check=True)
+        library = ctypes.CDLL(str(dll))
+        try:
+            for name in tests:
+                result = getattr(library, name)()
+                if result:
+                    raise AssertionError(f"{name} failed at {source} line {result}")
+                if library.test_unexpected_calls():
+                    raise AssertionError(f"{name} called an unrelated protocol mock")
+                print(f"PASS {name}")
+        finally:
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.FreeLibrary.argtypes = [ctypes.c_void_p]
+            kernel32.FreeLibrary.restype = ctypes.c_int
+            if not kernel32.FreeLibrary(library._handle):
+                raise ctypes.WinError(ctypes.get_last_error())

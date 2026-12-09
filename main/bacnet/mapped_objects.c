@@ -21,6 +21,7 @@ static const char *TAG = "mapped_objects";
 static const char *NVS_NAMESPACE = "gw_points_v1";
 static char saved_names[GATEWAY_MAX_POINTS][65];
 static char saved_descriptions[GATEWAY_MAX_POINTS][129];
+static char temporary_name[65];
 static uint32_t next_write_id;
 static bool invalid_sample[GATEWAY_MAX_POINTS];
 
@@ -239,6 +240,9 @@ static bool mapped_write_property(BACNET_WRITE_PROPERTY_DATA *wp)
         if (data.tag != BACNET_APPLICATION_TAG_BOOLEAN) {
             return write_error(wp, ERROR_CLASS_PROPERTY, ERROR_CODE_INVALID_DATA_TYPE, point);
         }
+        if (data.type.Boolean) {
+            modbus_service_cancel_pending_write((size_t)(point - USER_POINT_MAPPINGS));
+        }
         switch (type) {
         case GATEWAY_OBJECT_AI: Analog_Input_Out_Of_Service_Set(point->instance, data.type.Boolean); break;
         case GATEWAY_OBJECT_AV: Analog_Value_Out_Of_Service_Set(point->instance, data.type.Boolean); break;
@@ -246,6 +250,33 @@ static bool mapped_write_property(BACNET_WRITE_PROPERTY_DATA *wp)
         case GATEWAY_OBJECT_BV: Binary_Value_Out_Of_Service_Set(point->instance, data.type.Boolean); break;
         }
         return true;
+    }
+    if (wp->object_property == PROP_OBJECT_NAME ||
+        wp->object_property == PROP_DESCRIPTION) {
+        BACNET_APPLICATION_DATA_VALUE data = {0};
+        if (!decode_property_value(wp, &data, point)) {
+            return false;
+        }
+        if (data.tag != BACNET_APPLICATION_TAG_CHARACTER_STRING) {
+            return write_error(wp, ERROR_CLASS_PROPERTY, ERROR_CODE_INVALID_DATA_TYPE, point);
+        }
+        if (data.type.Character_String.encoding != CHARACTER_ANSI_X34) {
+            return write_error(wp, ERROR_CLASS_PROPERTY,
+                ERROR_CODE_CHARACTER_SET_NOT_SUPPORTED, point);
+        }
+        size_t length = data.type.Character_String.length;
+        bool name = wp->object_property == PROP_OBJECT_NAME;
+        if (length > (name ? 64U : 128U) || (name && length == 0) ||
+            memchr(data.type.Character_String.value, 0, length)) {
+            return write_error(wp, ERROR_CLASS_PROPERTY, ERROR_CODE_VALUE_OUT_OF_RANGE, point);
+        }
+        BACNET_OBJECT_TYPE found_type;
+        uint32_t found_instance;
+        if (name && Device_Valid_Object_Name(&data.type.Character_String,
+                &found_type, &found_instance) &&
+            (found_type != wp->object_type || found_instance != wp->object_instance)) {
+            return write_error(wp, ERROR_CLASS_PROPERTY, ERROR_CODE_DUPLICATE_NAME, point);
+        }
     }
     switch (type) {
     case GATEWAY_OBJECT_AI: return Analog_Input_Write_Property(wp);
@@ -316,6 +347,12 @@ static esp_err_t load_property(nvs_handle_t handle, const gateway_point_mapping_
     size_t loaded_size = size;
     esp_err_t err = text ? nvs_get_str(handle, key, value, &loaded_size) :
         nvs_get_blob(handle, key, value, &loaded_size);
+    if (err == ESP_OK && text &&
+        (loaded_size == 0 || loaded_size > size ||
+         ((const char *)value)[loaded_size - 1] != '\0' ||
+         memchr(value, '\0', loaded_size - 1))) {
+        err = ESP_ERR_INVALID_SIZE;
+    }
     if (err == ESP_OK && !text && loaded_size != size) {
         err = ESP_ERR_INVALID_SIZE;
     }
@@ -325,9 +362,16 @@ static esp_err_t load_property(nvs_handle_t handle, const gateway_point_mapping_
     return err;
 }
 
-static esp_err_t load_metadata(size_t index)
+static bool invalid_saved_property(esp_err_t err)
+{
+    return err == ESP_ERR_INVALID_SIZE || err == ESP_ERR_NVS_INVALID_LENGTH ||
+        err == ESP_ERR_NVS_TYPE_MISMATCH;
+}
+
+static esp_err_t load_metadata(size_t index, bool names_only, bool *deferred_name)
 {
     const gateway_point_mapping_t *p = &USER_POINT_MAPPINGS[index];
+    *deferred_name = false;
     nvs_handle_t handle;
     esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READONLY, &handle);
     if (err == ESP_ERR_NVS_NOT_FOUND) {
@@ -340,9 +384,13 @@ static esp_err_t load_metadata(size_t index)
     char *buffers[] = {saved_names[index], saved_descriptions[index]};
     const char *properties[] = {"name", "desc"};
     size_t sizes[] = {sizeof(saved_names[index]), sizeof(saved_descriptions[index])};
-    for (size_t j = 0; j < 2; ++j) {
+    for (size_t j = 0; j < (names_only ? 1U : 2U); ++j) {
         err = load_property(handle, p, properties[j], buffers[j], sizes[j], true);
         if (err == ESP_ERR_NVS_NOT_FOUND) {
+            continue;
+        }
+        if (invalid_saved_property(err)) {
+            ESP_LOGW(TAG, "Ignoring invalid saved %s for %s", properties[j], p->name);
             continue;
         }
         if (err != ESP_OK) {
@@ -350,9 +398,26 @@ static esp_err_t load_metadata(size_t index)
             return err;
         }
         if (j == 0 && !buffers[j][0]) {
-            ESP_LOGE(TAG, "Saved object name is empty for %s", p->name);
-            nvs_close(handle);
-            return ESP_ERR_INVALID_ARG;
+            ESP_LOGW(TAG, "Ignoring empty saved name for %s", p->name);
+            continue;
+        }
+        if (j == 0) {
+            static const BACNET_OBJECT_TYPE types[] = {
+                OBJECT_ANALOG_INPUT, OBJECT_ANALOG_VALUE,
+                OBJECT_BINARY_INPUT, OBJECT_BINARY_VALUE
+            };
+            BACNET_CHARACTER_STRING name;
+            BACNET_OBJECT_TYPE found_type;
+            uint32_t found_instance;
+            if (!characterstring_init_ansi(&name, buffers[j])) {
+                ESP_LOGW(TAG, "Ignoring invalid saved name for %s", p->name);
+                continue;
+            }
+            if (Device_Valid_Object_Name(&name, &found_type, &found_instance) &&
+                (found_type != types[p->object_type] || found_instance != p->instance)) {
+                *deferred_name = true;
+                continue;
+            }
         }
         bool applied = false;
         switch (p->object_type) {
@@ -379,6 +444,10 @@ static esp_err_t load_metadata(size_t index)
             return ESP_FAIL;
         }
     }
+    if (names_only) {
+        nvs_close(handle);
+        return ESP_OK;
+    }
     if (p->object_type == GATEWAY_OBJECT_AI || p->object_type == GATEWAY_OBJECT_AV) {
         uint16_t units;
         err = load_property(handle, p, "unit", &units, sizeof(units), false);
@@ -390,7 +459,9 @@ static esp_err_t load_metadata(size_t index)
                 err = ESP_FAIL;
             }
         }
-        if (err != ESP_OK && err != ESP_ERR_NVS_NOT_FOUND) {
+        if (invalid_saved_property(err)) {
+            ESP_LOGW(TAG, "Ignoring invalid saved units for %s", p->name);
+        } else if (err != ESP_OK && err != ESP_ERR_NVS_NOT_FOUND) {
             ESP_LOGE(TAG, "Cannot restore units for %s", p->name);
             nvs_close(handle);
             return err;
@@ -401,18 +472,85 @@ static esp_err_t load_metadata(size_t index)
         err = load_property(handle, p, "cov", &cov, sizeof(cov), false);
         if (err == ESP_OK) {
             if (!isfinite(cov) || cov <= 0) {
-                err = ESP_ERR_INVALID_ARG;
+                ESP_LOGW(TAG, "Ignoring invalid saved COV increment for %s", p->name);
             } else {
                 Analog_Input_COV_Increment_Set(p->instance, cov);
             }
         }
-        if (err != ESP_OK && err != ESP_ERR_NVS_NOT_FOUND) {
+        if (invalid_saved_property(err)) {
+            ESP_LOGW(TAG, "Ignoring invalid saved COV increment for %s", p->name);
+        } else if (err != ESP_OK && err != ESP_ERR_NVS_NOT_FOUND) {
             ESP_LOGE(TAG, "Cannot restore COV increment for %s", p->name);
             nvs_close(handle);
             return err;
         }
     }
     nvs_close(handle);
+    return ESP_OK;
+}
+
+/* A temporary name lets valid saved swaps be restored without duplicate names. */
+static esp_err_t unblock_saved_name_cycle(const bool *deferred_names, bool *unblocked)
+{
+    static const BACNET_OBJECT_TYPE types[] = {
+        OBJECT_ANALOG_INPUT, OBJECT_ANALOG_VALUE,
+        OBJECT_BINARY_INPUT, OBJECT_BINARY_VALUE
+    };
+    *unblocked = false;
+    for (size_t start = 0; start < USER_POINT_MAPPING_COUNT; ++start) {
+        bool visited[GATEWAY_MAX_POINTS] = {false};
+        bool can_follow = true;
+        size_t index = start;
+        while (deferred_names[index] && !visited[index]) {
+            visited[index] = true;
+            BACNET_CHARACTER_STRING name;
+            BACNET_OBJECT_TYPE owner_type;
+            uint32_t owner_instance;
+            if (!characterstring_init_ansi(&name, saved_names[index]) ||
+                !Device_Valid_Object_Name(&name, &owner_type, &owner_instance)) {
+                can_follow = false;
+                break;
+            }
+            size_t owner = 0;
+            while (owner < USER_POINT_MAPPING_COUNT &&
+                (types[USER_POINT_MAPPINGS[owner].object_type] != owner_type ||
+                 USER_POINT_MAPPINGS[owner].instance != owner_instance)) {
+                ++owner;
+            }
+            if (owner == USER_POINT_MAPPING_COUNT) {
+                can_follow = false;
+                break;
+            }
+            index = owner;
+        }
+        if (!can_follow || !deferred_names[index] || !visited[index]) {
+            continue;
+        }
+        BACNET_CHARACTER_STRING candidate;
+        unsigned suffix = 0;
+        do {
+            if (suffix == UINT16_MAX) {
+                ESP_LOGE(TAG, "Cannot find temporary object name");
+                return ESP_FAIL;
+            }
+            snprintf(temporary_name, sizeof(temporary_name), "__gw_restore_%u", suffix++);
+            characterstring_init_ansi(&candidate, temporary_name);
+        } while (Device_Valid_Object_Name(&candidate, NULL, NULL));
+        const gateway_point_mapping_t *p = &USER_POINT_MAPPINGS[index];
+        bool applied = false;
+        switch (p->object_type) {
+        case GATEWAY_OBJECT_AI: applied = Analog_Input_Name_Set(p->instance, temporary_name); break;
+        case GATEWAY_OBJECT_AV: applied = Analog_Value_Name_Set(p->instance, temporary_name); break;
+        case GATEWAY_OBJECT_BI: applied = Binary_Input_Name_Set(p->instance, temporary_name); break;
+        case GATEWAY_OBJECT_BV: applied = Binary_Value_Name_Set(p->instance, temporary_name); break;
+        }
+        if (!applied) {
+            ESP_LOGE(TAG, "Cannot temporarily rename %s", p->name);
+            return ESP_FAIL;
+        }
+        *unblocked = true;
+        return ESP_OK;
+    }
     return ESP_OK;
 }
 
@@ -469,9 +607,40 @@ esp_err_t bacnet_create_mapped_objects(void)
             ESP_LOGE(TAG, "Cannot create/configure mapping %zu (%s)", i, p->name);
             return ESP_FAIL;
         }
-        esp_err_t err = load_metadata(i);
+    }
+    bool deferred_names[GATEWAY_MAX_POINTS] = {false};
+    for (size_t i = 0; i < USER_POINT_MAPPING_COUNT; ++i) {
+        esp_err_t err = load_metadata(i, false, &deferred_names[i]);
         if (err != ESP_OK) {
             return err;
+        }
+    }
+    bool progress;
+    bool unblocked;
+    do {
+        progress = false;
+        for (size_t i = 0; i < USER_POINT_MAPPING_COUNT; ++i) {
+            if (deferred_names[i]) {
+                esp_err_t err = load_metadata(i, true, &deferred_names[i]);
+                if (err != ESP_OK) {
+                    return err;
+                }
+                if (!deferred_names[i]) {
+                    progress = true;
+                }
+            }
+        }
+        unblocked = false;
+        if (!progress) {
+            esp_err_t err = unblock_saved_name_cycle(deferred_names, &unblocked);
+            if (err != ESP_OK) {
+                return err;
+            }
+        }
+    } while (progress || unblocked);
+    for (size_t i = 0; i < USER_POINT_MAPPING_COUNT; ++i) {
+        if (deferred_names[i]) {
+            ESP_LOGW(TAG, "Ignoring duplicate saved name for %s", USER_POINT_MAPPINGS[i].name);
         }
     }
     for (unsigned index = 1; index <= Device_Object_List_Count(); ++index) {

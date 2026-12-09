@@ -20,8 +20,27 @@ static portMUX_TYPE snapshot_lock = portMUX_INITIALIZER_UNLOCKED;
 static modbus_service_mode_t service_mode;
 static modbus_point_state_t snapshots[GATEWAY_MAX_POINTS];
 static bool pending[GATEWAY_MAX_POINTS];
+static bool cancel_pending[GATEWAY_MAX_POINTS];
 static modbus_counters_t counters;
 static QueueHandle_t write_queue;
+
+static bool begin_queued_write(const modbus_write_command_t *command)
+{
+    bool cancelled = false;
+    portENTER_CRITICAL(&snapshot_lock);
+    for (size_t i = 0; i < command->count; ++i) {
+        cancelled |= cancel_pending[command->first_point + i];
+    }
+    if (cancelled) {
+        for (size_t i = 0; i < command->count; ++i) {
+            size_t index = command->first_point + i;
+            pending[index] = false;
+            cancel_pending[index] = false;
+        }
+    }
+    portEXIT_CRITICAL(&snapshot_lock);
+    return !cancelled;
+}
 
 #if CONFIG_USER_MODBUS_RTU && CONFIG_FMB_COMM_MODE_RTU_EN
 static modbus_engine_t engine;
@@ -88,20 +107,25 @@ static void worker(void *context)
     for (;;) {
         modbus_write_command_t command;
         if (xQueueReceive(write_queue, &command, 0) == pdTRUE) {
-            modbus_result_t result = modbus_engine_write(&engine, &command);
-            if (result != MODBUS_OK) {
-                ESP_LOGW(TAG, "Write id=%lu point=%u count=%u failed: result=%u",
-                    (unsigned long)command.id, (unsigned)command.first_point,
-                    (unsigned)command.count, (unsigned)result);
+            if (!begin_queued_write(&command)) {
+                ESP_LOGI(TAG, "Cancelled queued write id=%lu", (unsigned long)command.id);
+            } else {
+                modbus_result_t result = modbus_engine_write(&engine, &command);
+                if (result != MODBUS_OK) {
+                    ESP_LOGW(TAG, "Write id=%lu point=%u count=%u failed: result=%u",
+                        (unsigned long)command.id, (unsigned)command.first_point,
+                        (unsigned)command.count, (unsigned)result);
+                }
+                /* Publish completion before allowing another command on these points. */
+                portENTER_CRITICAL(&snapshot_lock);
+                for (size_t i = 0; i < command.count; ++i) {
+                    size_t index = command.first_point + i;
+                    snapshots[index] = engine.state[index];
+                    pending[index] = false;
+                    cancel_pending[index] = false;
+                }
+                portEXIT_CRITICAL(&snapshot_lock);
             }
-            /* Publish completion before allowing another command on these points. */
-            portENTER_CRITICAL(&snapshot_lock);
-            for (size_t i = 0; i < command.count; ++i) {
-                size_t index = command.first_point + i;
-                snapshots[index] = engine.state[index];
-                pending[index] = false;
-            }
-            portEXIT_CRITICAL(&snapshot_lock);
         }
         modbus_engine_poll(&engine);
         publish();
@@ -325,6 +349,7 @@ esp_err_t modbus_service_queue_write(const modbus_write_command_t *command)
     if (running && !busy) {
         for (size_t i = 0; i < command->count; ++i) {
             pending[command->first_point + i] = true;
+            cancel_pending[command->first_point + i] = false;
         }
     }
     portEXIT_CRITICAL(&snapshot_lock);
@@ -336,10 +361,24 @@ esp_err_t modbus_service_queue_write(const modbus_write_command_t *command)
         portENTER_CRITICAL(&snapshot_lock);
         for (size_t i = 0; i < command->count; ++i) {
             pending[command->first_point + i] = false;
+            cancel_pending[command->first_point + i] = false;
         }
         portEXIT_CRITICAL(&snapshot_lock);
         ESP_LOGW(TAG, "Modbus write queue is full");
         return ESP_ERR_NO_MEM;
     }
     return ESP_OK;
+}
+
+void modbus_service_cancel_pending_write(size_t index)
+{
+    if (index >= USER_POINT_MAPPING_COUNT) {
+        ESP_LOGE(TAG, "Invalid point for write cancellation: %u", (unsigned)index);
+        return;
+    }
+    portENTER_CRITICAL(&snapshot_lock);
+    if (pending[index]) {
+        cancel_pending[index] = true;
+    }
+    portEXIT_CRITICAL(&snapshot_lock);
 }

@@ -8,6 +8,7 @@
 #define DISPLAY_MODBUS_VALUE_COUNT 4U
 
 typedef struct {
+    const char *label;
     double value;
     bool available;
 } display_modbus_value_t;

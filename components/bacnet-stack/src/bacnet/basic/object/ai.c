@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 /* BACnet Stack defines - first */
 #include "bacnet/bacdef.h"
 /* BACnet Stack API */
@@ -286,6 +287,10 @@ bool Analog_Input_Name_Set(uint32_t object_instance, const char *new_name)
     pObject = Analog_Input_Object(object_instance);
     if (pObject) {
         status = true;
+        if (pObject->Owned_Object_Name != new_name) {
+            free(pObject->Owned_Object_Name);
+            pObject->Owned_Object_Name = NULL;
+        }
         pObject->Object_Name = new_name;
     }
 
@@ -568,6 +573,10 @@ bool Analog_Input_Description_Set(
 
     pObject = Analog_Input_Object(object_instance);
     if (pObject) {
+        if (pObject->Owned_Description != new_name) {
+            free(pObject->Owned_Description);
+            pObject->Owned_Description = NULL;
+        }
         pObject->Description = new_name;
         status = true;
     }
@@ -1245,7 +1254,7 @@ bool Analog_Input_Write_Property(BACNET_WRITE_PROPERTY_DATA *wp_data)
                 BACNET_APPLICATION_TAG_REAL);
 
             if (status) {
-                if (value.type.Real >= 0.0f) {
+                if (isfinite(value.type.Real) && value.type.Real > 0.0f) {
                     Analog_Input_COV_Increment_Set(
                         wp_data->object_instance,
                         value.type.Real);
@@ -1263,47 +1272,42 @@ bool Analog_Input_Write_Property(BACNET_WRITE_PROPERTY_DATA *wp_data)
             }
             break;
         case PROP_OBJECT_NAME:
-            status = write_property_type_valid(
-                wp_data, &value, BACNET_APPLICATION_TAG_CHARACTER_STRING);
-            if (status) {
-                uint16_t len = value.type.Character_String.length;
-                size_t copy_len = len;
-                if (copy_len > 64) {
-                    copy_len = 64;
-                }
-                char *name_buf = calloc(copy_len + 1, 1);
-                if (name_buf) {
-                    if (copy_len > 0) {
-                        memcpy(name_buf, value.type.Character_String.value, copy_len);
-                    }
-                    name_buf[copy_len] = 0;
-                    Analog_Input_Name_Set(wp_data->object_instance, name_buf);
-                }
-                bacnet_nvs_save_ai_name(wp_data->object_instance,
-                    (const char *)value.type.Character_String.value,
-                    value.type.Character_String.length);
-            }
-            break;
         case PROP_DESCRIPTION:
             status = write_property_type_valid(
                 wp_data, &value, BACNET_APPLICATION_TAG_CHARACTER_STRING);
             if (status) {
                 uint16_t len = value.type.Character_String.length;
-                size_t copy_len = len;
-                if (copy_len > 128) {
-                    copy_len = 128;
+                bool name = wp_data->object_property == PROP_OBJECT_NAME;
+                if (value.type.Character_String.encoding != CHARACTER_ANSI_X34) {
+                    wp_data->error_class = ERROR_CLASS_PROPERTY;
+                    wp_data->error_code = ERROR_CODE_CHARACTER_SET_NOT_SUPPORTED;
+                    status = false;
+                    break;
                 }
-                char *desc_buf = calloc(copy_len + 1, 1);
-                if (desc_buf) {
-                    if (copy_len > 0) {
-                        memcpy(desc_buf, value.type.Character_String.value, copy_len);
-                    }
-                    desc_buf[copy_len] = 0;
-                    Analog_Input_Description_Set(wp_data->object_instance, desc_buf);
+                if (len > (name ? 64 : 128) || (name && len == 0) ||
+                    memchr(value.type.Character_String.value, 0, len)) {
+                    wp_data->error_class = ERROR_CLASS_PROPERTY;
+                    wp_data->error_code = ERROR_CODE_VALUE_OUT_OF_RANGE;
+                    status = false;
+                    break;
                 }
-                bacnet_nvs_save_ai_desc(wp_data->object_instance,
-                    (const char *)value.type.Character_String.value,
-                    value.type.Character_String.length);
+                char *text = calloc((size_t)len + 1, 1);
+                if (!text) {
+                    wp_data->error_class = ERROR_CLASS_RESOURCES;
+                    wp_data->error_code = ERROR_CODE_NO_SPACE_TO_ADD_LIST_ELEMENT;
+                    status = false;
+                    break;
+                }
+                memcpy(text, value.type.Character_String.value, len);
+                if (name) {
+                    Analog_Input_Name_Set(wp_data->object_instance, text);
+                    pObject->Owned_Object_Name = text;
+                    bacnet_nvs_save_ai_name(wp_data->object_instance, text, len);
+                } else {
+                    Analog_Input_Description_Set(wp_data->object_instance, text);
+                    pObject->Owned_Description = text;
+                    bacnet_nvs_save_ai_desc(wp_data->object_instance, text, len);
+                }
             }
             break;
 #if defined(INTRINSIC_REPORTING)
@@ -2176,6 +2180,8 @@ bool Analog_Input_Delete(uint32_t object_instance)
 
     pObject = Keylist_Data_Delete(Object_List, object_instance);
     if (pObject) {
+        free(pObject->Owned_Object_Name);
+        free(pObject->Owned_Description);
         free(pObject);
         status = true;
     }
@@ -2194,6 +2200,8 @@ void Analog_Input_Cleanup(void)
         do {
             pObject = Keylist_Data_Pop(Object_List);
             if (pObject) {
+                free(pObject->Owned_Object_Name);
+                free(pObject->Owned_Description);
                 free(pObject);
             }
         } while (pObject);

@@ -41,9 +41,18 @@ typedef struct {
     } data;
 } bacnet_event_t;
 
+typedef struct {
+    uint32_t bip_drops;
+    uint32_t mstp_drops;
+    uint32_t other_drops;
+    uint32_t observed_peak_depth;
+    uint64_t max_delay_us;
+} bacnet_event_bus_stats_t;
+
 bool bacnet_event_bus_init(uint32_t queue_length);
 bool bacnet_event_bus_enqueue(const bacnet_event_t *event, TickType_t timeout);
 bool bacnet_event_bus_dequeue(bacnet_event_t *event, TickType_t timeout);
+void bacnet_event_bus_get_stats(bacnet_event_bus_stats_t *stats);
 
 #ifdef __cplusplus
 }

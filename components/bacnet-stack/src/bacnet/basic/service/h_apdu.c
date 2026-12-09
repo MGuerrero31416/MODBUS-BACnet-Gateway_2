@@ -21,6 +21,10 @@
 #include "bacnet/basic/tsm/tsm.h"
 #include "bacnet/basic/services.h"
 
+#ifdef ESP_PLATFORM
+#include "esp_log.h"
+#endif
+
 /* APDU Timeout in Milliseconds */
 static uint16_t Timeout_Milliseconds = 3000;
 /* Number of APDU Retries */
@@ -552,6 +556,21 @@ static bool apdu_unconfirmed_dcc_disabled(uint8_t service_choice)
     return status;
 }
 
+#if !BACNET_SVC_SERVER && MAX_TSM_TRANSACTIONS
+static bool apdu_negative_response_matches(
+    const BACNET_ADDRESS *src, uint8_t invoke_id)
+{
+    if (tsm_transaction_matches(invoke_id, src)) {
+        return true;
+    }
+#ifdef ESP_PLATFORM
+    ESP_LOGW("bacnet_apdu", "Ignoring unmatched negative response: invoke=%u",
+        (unsigned)invoke_id);
+#endif
+    return false;
+}
+#endif
+
 /** Process the APDU header and invoke the appropriate service handler
  * to manage the received request.
  * Almost all requests and ACKs invoke this function.
@@ -694,6 +713,11 @@ void apdu_handler(
                 break;
             }
             invoke_id = apdu[1];
+#if MAX_TSM_TRANSACTIONS
+            if (!apdu_negative_response_matches(src, invoke_id)) {
+                break;
+            }
+#endif
             service_choice = apdu[2];
             /* prepare the service request buffer and length */
             service_request_len = apdu_len - 3;
@@ -721,6 +745,11 @@ void apdu_handler(
                 break;
             }
             invoke_id = apdu[1];
+#if MAX_TSM_TRANSACTIONS
+            if (!apdu_negative_response_matches(src, invoke_id)) {
+                break;
+            }
+#endif
             reason = apdu[2];
             if (Reject_Function) {
                 Reject_Function(src, invoke_id, reason);
@@ -733,6 +762,11 @@ void apdu_handler(
             }
             server = apdu[0] & 0x01;
             invoke_id = apdu[1];
+#if MAX_TSM_TRANSACTIONS
+            if (!apdu_negative_response_matches(src, invoke_id)) {
+                break;
+            }
+#endif
             reason = apdu[2];
             if (Abort_Function) {
                 Abort_Function(src, invoke_id, reason, server);

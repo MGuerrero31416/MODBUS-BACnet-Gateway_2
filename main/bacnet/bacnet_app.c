@@ -24,11 +24,13 @@
 #include "bacnet/basic/services.h"
 #include "bacnet/basic/tsm/tsm.h"
 #include "bacnet/datalink/bip.h"
+#include "bacnet/datalink/bvlc.h"
 #include "bacnet/datalink/datalink.h"
 #include "bacnet/datalink/dlmstp.h"
 #include "bacnet/datalink/mstp.h"
 #include "bacnet/npdu.h"
 #include "bacnet_event_bus.h"
+#include "bacnet_npdu_dispatch.h"
 #include "bacnet_coordinator.h"
 #include "bacnet_dispatcher_config.h"
 #include "esp_event.h"
@@ -74,8 +76,11 @@ static uint64_t s_core_last_fast_tick_us = 0;
 static uint64_t s_core_last_slow_tick_us = 0;
 static uint32_t s_mstp_i_am_tick = 0;
 static uint32_t s_mstp_diag_reset_tick = 0;
+static uint32_t s_bbmd_renew_elapsed = 0;
+static bool s_bbmd_configured = false;
 
 static void bacnet_register_with_bbmd(void);
+static void bacnet_bbmd_maintenance(void);
 static void bacnet_receive_task(void *pvParameters);
 static void bacnet_mstp_receive_task(void *pvParameters);
 static void bacnet_core_task(void *pvParameters);
@@ -102,6 +107,26 @@ static void profiled_handler_subscribe_cov_property(
     uint16_t service_len,
     BACNET_ADDRESS *src,
     BACNET_CONFIRMED_SERVICE_DATA *service_data);
+static void cov_error_handler(BACNET_ADDRESS *src, uint8_t invoke_id,
+    BACNET_ERROR_CLASS error_class, BACNET_ERROR_CODE error_code)
+{
+    (void)error_class;
+    (void)error_code;
+    handler_cov_notification_failed(src, invoke_id);
+}
+
+static void cov_reject_handler(BACNET_ADDRESS *src, uint8_t invoke_id, uint8_t reason)
+{
+    (void)reason;
+    handler_cov_notification_failed(src, invoke_id);
+}
+
+static void cov_abort_handler(BACNET_ADDRESS *src, uint8_t invoke_id, uint8_t reason, bool server)
+{
+    (void)reason;
+    (void)server;
+    handler_cov_notification_failed(src, invoke_id);
+}
 
 static void bacnet_profile_notify(bacnet_app_profile_event_t event)
 {
@@ -142,7 +167,9 @@ static bool bacnet_mstp_init(void)
         ESP_LOGE(TAG, "MS/TP requires CONFIG_FREERTOS_HZ=1000 for its 1 ms receive task");
         return false;
     }
-    MSTP_RS485_Init();
+    if (!MSTP_RS485_Try_Init()) {
+        return false;
+    }
 
     memset(&s_mstp_port, 0, sizeof(s_mstp_port));
     memset(&s_mstp_user, 0, sizeof(s_mstp_user));
@@ -187,6 +214,8 @@ esp_err_t bacnet_app_init(
     s_bip_ready = false;
     s_mstp_ready = false;
     s_datalink_default = NULL;
+    s_bbmd_renew_elapsed = 0;
+    s_bbmd_configured = false;
 
     if (!USER_ENABLE_BACNET_IP &&
         !USER_ENABLE_BACNET_MSTP) {
@@ -238,7 +267,7 @@ esp_err_t bacnet_app_init(
                 "esp_netif_init failed: %s",
                 esp_err_to_name(err));
 
-            return err;
+            goto initialize_mstp;
         }
 
         err = esp_event_loop_create_default();
@@ -255,10 +284,13 @@ esp_err_t bacnet_app_init(
                 "Default event loop creation failed: %s",
                 esp_err_to_name(err));
 
-            return err;
+            goto initialize_mstp;
         }
 
-        wifi_init_sta();
+        err = wifi_init_sta();
+        if (err != ESP_OK) {
+            goto initialize_mstp;
+        }
 
         ESP_LOGI(
             TAG,
@@ -276,7 +308,7 @@ esp_err_t bacnet_app_init(
                 TAG,
                 "Failed to initialize BACnet/IP datalink");
 
-            return ESP_FAIL;
+            goto initialize_mstp;
         }
 
         s_bip_ready = true;
@@ -297,6 +329,7 @@ esp_err_t bacnet_app_init(
             "BACnet/IP transport initialized");
     }
 
+initialize_mstp:
     /*
      * Initialize BACnet MS/TP.
      *
@@ -313,7 +346,7 @@ esp_err_t bacnet_app_init(
                 TAG,
                 "Failed to initialize BACnet MS/TP");
 
-            return ESP_FAIL;
+            goto select_transport;
         }
 
 #if BACNET_USE_DISPATCHER_CORE
@@ -330,7 +363,7 @@ esp_err_t bacnet_app_init(
                 "Failed to initialize BACnet MS/TP "
                 "datalink interface");
 
-            return ESP_FAIL;
+            goto select_transport;
         }
 
         s_mstp_ready = true;
@@ -346,6 +379,7 @@ esp_err_t bacnet_app_init(
             "BACnet MS/TP transport initialized");
     }
 
+select_transport:
     /*
      * Select a default only from transports that actually
      * initialized successfully.
@@ -425,6 +459,10 @@ esp_err_t bacnet_app_init(
     apdu_set_confirmed_handler(
         SERVICE_CONFIRMED_SUBSCRIBE_COV_PROPERTY,
         profiled_handler_subscribe_cov_property);
+
+    apdu_set_error_handler(SERVICE_CONFIRMED_COV_NOTIFICATION, cov_error_handler);
+    apdu_set_reject_handler(cov_reject_handler);
+    apdu_set_abort_handler(cov_abort_handler);
 
     handler_cov_init();
 
@@ -639,13 +677,34 @@ esp_err_t bacnet_app_start(
 
 void bacnet_app_maintenance_1s(void)
 {
+    static uint32_t queue_report_seconds;
+    static uint32_t reported_bip_drops;
+    static uint32_t reported_mstp_drops;
+    static uint32_t reported_other_drops;
 #if !BACNET_USE_DISPATCHER_CORE
     if (s_bip_ready) {
         bacnet_datalink_lock(s_datalink_bip);
         datalink_maintenance_timer(1);
+        bacnet_bbmd_maintenance();
         bacnet_datalink_unlock();
     }
 #endif
+    if (++queue_report_seconds >= 30) {
+        bacnet_event_bus_stats_t stats;
+        bacnet_event_bus_get_stats(&stats);
+        esp_log_level_t level =
+            (stats.bip_drops != reported_bip_drops ||
+             stats.mstp_drops != reported_mstp_drops ||
+             stats.other_drops != reported_other_drops) ? ESP_LOG_WARN : ESP_LOG_INFO;
+        ESP_LOG_LEVEL_LOCAL(level, TAG, "BACnet queue: dropped bip=%lu mstp=%lu other=%lu peak_observed=%lu max_delay_ms=%llu",
+            (unsigned long)stats.bip_drops, (unsigned long)stats.mstp_drops,
+            (unsigned long)stats.other_drops, (unsigned long)stats.observed_peak_depth,
+            (unsigned long long)(stats.max_delay_us / 1000U));
+        reported_bip_drops = stats.bip_drops;
+        reported_mstp_drops = stats.mstp_drops;
+        reported_other_drops = stats.other_drops;
+        queue_report_seconds = 0;
+    }
 
     if (s_mstp_ready) {
         ++s_mstp_i_am_tick;
@@ -687,7 +746,7 @@ void bacnet_app_reset_mstp_diagnostics(void)
 
     MSTP_RS485_Preamble_Counts_Get_Reset(&preamble_55, &preamble_55ff);
 
-    ESP_LOGI(
+    ESP_LOGD(
         TAG,
         "MS/TP 30s diag: rx_bytes=%lu preamble_55=%lu preamble_55ff=%lu pdu_count=%lu",
         (unsigned long)rx_bytes,
@@ -696,7 +755,13 @@ void bacnet_app_reset_mstp_diagnostics(void)
         (unsigned long)pdu_count);
     struct dlmstp_statistics statistics = {0};
     dlmstp_fill_statistics(&statistics);
-    ESP_LOGI(TAG,
+    ESP_LOGI(TAG, "MS/TP: rx_bytes_30s=%lu pdus_30s=%lu valid_total=%lu invalid_total=%lu crc_total=%lu lost_token_total=%lu",
+        (unsigned long)rx_bytes, (unsigned long)pdu_count,
+        (unsigned long)statistics.receive_valid_frame_counter,
+        (unsigned long)statistics.receive_invalid_frame_counter,
+        (unsigned long)statistics.bad_crc_counter,
+        (unsigned long)statistics.lost_token_counter);
+    ESP_LOGD(TAG,
         "MS/TP totals: tx_frames=%lu valid=%lu other=%lu invalid=%lu crc=%lu poll_for_master=%lu lost_token=%lu",
         (unsigned long)statistics.transmit_frame_counter,
         (unsigned long)statistics.receive_valid_frame_counter,
@@ -755,20 +820,10 @@ static void bacnet_receive_task(void *pvParameters)
 
 #if !BACNET_USE_DISPATCHER_CORE
             bacnet_profile_notify(BACNET_APP_PROFILE_BIP_RX);
-            BACNET_ADDRESS orig_src = src;
-            BACNET_ADDRESS dest = {0};
-            BACNET_NPDU_DATA npdu_data = {0};
-            int apdu_offset = bacnet_npdu_decode(
-                rx_buffer, pdu_len, &dest, &src, &npdu_data);
-            if (src.len == 0) {
-                src = orig_src;
-            }
-            if (apdu_offset > 0 && apdu_offset < (int)pdu_len) {
-                bacnet_datalink_lock(s_datalink_bip);
-                apdu_handler(&src, &rx_buffer[apdu_offset], pdu_len - apdu_offset);
-                bacnet_datalink_unlock();
-                bacnet_profile_notify(BACNET_APP_PROFILE_BIP_RX);
-            }
+            bacnet_datalink_lock(s_datalink_bip);
+            (void)bacnet_dispatch_npdu(&src, rx_buffer, pdu_len);
+            bacnet_datalink_unlock();
+            bacnet_profile_notify(BACNET_APP_PROFILE_BIP_RX);
 #endif
         }
         vTaskDelay(pdMS_TO_TICKS(10));
@@ -810,9 +865,14 @@ static void bacnet_mstp_receive_task(void *pvParameters)
             bacnet_profile_notify(BACNET_APP_PROFILE_MSTP_RX);
             BACNET_ADDRESS dest = {0};
             BACNET_NPDU_DATA npdu_data = {0};
+            BACNET_ADDRESS original = src;
             int apdu_offset = bacnet_npdu_decode(
                 rx_buffer, pdu_len, &dest, &src, &npdu_data);
-            if (apdu_offset > 0 && apdu_offset < (int)pdu_len) {
+            src = original;
+            bacnet_datalink_lock(s_datalink_mstp);
+            bool handled = bacnet_dispatch_npdu(&src, rx_buffer, pdu_len);
+            bacnet_datalink_unlock();
+            if (handled) {
                 s_mstp_apdu_count++;
                 if ((apdu_offset + 4) <= (int)pdu_len) {
                     uint8_t pdu_type = rx_buffer[apdu_offset] & 0xF0;
@@ -825,14 +885,7 @@ static void bacnet_mstp_receive_task(void *pvParameters)
                         s_mstp_wp_total++;
                     }
                 }
-                bacnet_datalink_lock(s_datalink_mstp);
-                apdu_handler(&src, &rx_buffer[apdu_offset], pdu_len - apdu_offset);
-                bacnet_datalink_unlock();
                 bacnet_profile_notify(BACNET_APP_PROFILE_MSTP_RX);
-            } else {
-                ESP_LOGW(TAG, "MS/TP RX frame decode failed: len=%u apdu_offset=%d src.len=%u src.mac=%u",
-                    (unsigned)pdu_len, apdu_offset, (unsigned)src.len,
-                    (unsigned)(src.len ? src.mac[0] : 0));
             }
 #endif
         }
@@ -846,9 +899,9 @@ static void bacnet_cov_task(void *pvParameters)
     while (1) {
         char *active_datalink = s_datalink_default;
         if (!active_datalink) {
-            if (USER_ENABLE_BACNET_IP) {
+            if (s_bip_ready) {
                 active_datalink = s_datalink_bip;
-            } else if (USER_ENABLE_BACNET_MSTP) {
+            } else if (s_mstp_ready) {
                 active_datalink = s_datalink_mstp;
             }
         }
@@ -874,11 +927,43 @@ static void bacnet_register_with_bbmd(void)
     if (!USER_ENABLE_BBMD) {
         return;
     }
+    if (!USER_BBMD_PORT || !USER_BBMD_TTL_SECONDS ||
+        !(USER_BBMD_IP_OCTET_1 || USER_BBMD_IP_OCTET_2 ||
+          USER_BBMD_IP_OCTET_3 || USER_BBMD_IP_OCTET_4)) {
+        ESP_LOGE(TAG, "Invalid BBMD address, port or lifetime; registration disabled");
+        return;
+    }
     BACNET_IP_ADDRESS bbmd_addr = { { USER_BBMD_IP_OCTET_1, USER_BBMD_IP_OCTET_2,
                                      USER_BBMD_IP_OCTET_3, USER_BBMD_IP_OCTET_4 },
                                     USER_BBMD_PORT };
-    int result = bvlc_register_with_bbmd(&bbmd_addr, USER_BBMD_TTL_SECONDS);
-    ESP_LOGI(TAG, "BBMD register result: %d", result);
+    int result;
+    if (!s_bbmd_configured) {
+        result = bvlc_register_with_bbmd(&bbmd_addr, USER_BBMD_TTL_SECONDS);
+        s_bbmd_configured = true;
+    } else {
+        uint8_t packet[6];
+        int length = bvlc_encode_register_foreign_device(
+            packet, sizeof(packet), USER_BBMD_TTL_SECONDS);
+        result = length > 0 ? bip_send_mpdu(&bbmd_addr, packet, (uint16_t)length) : 0;
+    }
+    if (result <= 0) {
+        ESP_LOGW(TAG, "BBMD registration send failed: %d", result);
+    } else {
+        ESP_LOGI(TAG, "BBMD registration sent (%d bytes)", result);
+    }
+}
+
+static void bacnet_bbmd_maintenance(void)
+{
+    if (!s_bip_ready || !USER_ENABLE_BBMD || !USER_BBMD_TTL_SECONDS) {
+        return;
+    }
+    uint32_t interval = USER_BBMD_TTL_SECONDS / 2U;
+    if (interval == 0) interval = 1;
+    if (++s_bbmd_renew_elapsed >= interval) {
+        s_bbmd_renew_elapsed = 0;
+        bacnet_register_with_bbmd();
+    }
 }
 
 static void profiled_handler_read_property(
@@ -909,7 +994,7 @@ static void profiled_handler_subscribe_cov(
     BACNET_ADDRESS *src,
     BACNET_CONFIRMED_SERVICE_DATA *service_data)
 {
-    ESP_LOGI(
+    ESP_LOGD(
         TAG,
         "SubscribeCOV handler RX: mac_len=%u mac=%u invoke=%u len=%u",
         (unsigned)(src ? src->mac_len : 0),
@@ -930,7 +1015,7 @@ static void profiled_handler_subscribe_cov_property(
     BACNET_ADDRESS *src,
     BACNET_CONFIRMED_SERVICE_DATA *service_data)
 {
-    ESP_LOGI(
+    ESP_LOGD(
         TAG,
         "SubscribeCOVProperty handler RX: mac_len=%u mac=%u invoke=%u len=%u",
         (unsigned)(src ? src->mac_len : 0),
@@ -954,79 +1039,26 @@ static void bacnet_process_frame_event(const bacnet_event_t *evt)
 
     if (evt->link_id == BACNET_EVENT_LINK_BIP) {
         BACNET_ADDRESS src = evt->src;
-        BACNET_ADDRESS orig_src = src;
-        BACNET_ADDRESS dest = {0};
-        BACNET_NPDU_DATA npdu_data = {0};
-        int apdu_offset = bacnet_npdu_decode(
-            (uint8_t *)evt->data.frame, evt->length, &dest, &src, &npdu_data);
-
-        if (src.len == 0) {
-            src = orig_src;
-        }
-
-        if (apdu_offset > 0 && apdu_offset < (int)evt->length) {
-            bacnet_profile_notify(BACNET_APP_PROFILE_BIP_RX);
+        bacnet_profile_notify(BACNET_APP_PROFILE_BIP_RX);
 #if defined(CONFIG_USER_DISPLAY_LORA_GATEWAY) && CONFIG_USER_DISPLAY_LORA_GATEWAY
-            bacnet_coordinator_activate_link(BACNET_LINK_BIP);
+        bacnet_coordinator_activate_link(BACNET_LINK_BIP);
 #endif
-            bacnet_datalink_lock(s_datalink_bip);
-            apdu_handler(&src, (uint8_t *)&evt->data.frame[apdu_offset], evt->length - apdu_offset);
-            bacnet_datalink_unlock();
-            bacnet_profile_notify(BACNET_APP_PROFILE_BIP_RX);
-        }
+        bacnet_datalink_lock(s_datalink_bip);
+        (void)bacnet_dispatch_npdu(&src, (uint8_t *)evt->data.frame, evt->length);
+        bacnet_datalink_unlock();
+        bacnet_profile_notify(BACNET_APP_PROFILE_BIP_RX);
     } else if (evt->link_id == BACNET_EVENT_LINK_MSTP) {
         BACNET_ADDRESS src = evt->src;
-        BACNET_ADDRESS orig_src = src;
-        BACNET_ADDRESS dest = {0};
-        BACNET_NPDU_DATA npdu_data = {0};
-        int apdu_offset = bacnet_npdu_decode(
-            (uint8_t *)evt->data.frame,
-            evt->length,
-            &dest,
-            &src,
-            &npdu_data);
-
-        /*
-         * Directly connected MS/TP NPDUs normally do not carry an
-         * NPDU source address. Preserve the MAC address supplied by
-         * dlmstp_receive() so confirmed-service handlers, including
-         * SubscribeCOV, receive the correct requester address.
-         */
-        if (src.len == 0) {
-            src = orig_src;
-        }
-
-        if (apdu_offset > 0 &&
-            apdu_offset < (int)evt->length) {
-            s_mstp_apdu_count++;
-
-            bacnet_profile_notify(
-                BACNET_APP_PROFILE_MSTP_RX);
-
+        bacnet_profile_notify(BACNET_APP_PROFILE_MSTP_RX);
 #if defined(CONFIG_USER_DISPLAY_LORA_GATEWAY) && CONFIG_USER_DISPLAY_LORA_GATEWAY
-            bacnet_coordinator_activate_link(BACNET_LINK_MSTP);
+        bacnet_coordinator_activate_link(BACNET_LINK_MSTP);
 #endif
-            bacnet_datalink_lock(s_datalink_mstp);
-
-            apdu_handler(
-                &src,
-                (uint8_t *)&evt->data.frame[apdu_offset],
-                evt->length - apdu_offset);
-
-            bacnet_datalink_unlock();
-
-            bacnet_profile_notify(
-                BACNET_APP_PROFILE_MSTP_RX);
-        } else {
-            ESP_LOGW(
-                TAG,
-                "MS/TP RX frame decode failed: "
-                "len=%u apdu_offset=%d src.len=%u src.mac=%u",
-                (unsigned)evt->length,
-                apdu_offset,
-                (unsigned)src.len,
-                (unsigned)(src.len ? src.mac[0] : 0));
+        bacnet_datalink_lock(s_datalink_mstp);
+        if (bacnet_dispatch_npdu(&src, (uint8_t *)evt->data.frame, evt->length)) {
+            s_mstp_apdu_count++;
         }
+        bacnet_datalink_unlock();
+        bacnet_profile_notify(BACNET_APP_PROFILE_MSTP_RX);
     }
 #else
     (void)evt;
@@ -1104,11 +1136,14 @@ static void bacnet_dispatcher_tick_100ms(void)
 
 static void bacnet_dispatcher_tick_1s(void)
 {
+    bacnet_datalink_lock(s_datalink_default);
     handler_cov_timer_seconds(1);
+    bacnet_datalink_unlock();
 
-    if (USER_ENABLE_BACNET_IP) {
+    if (s_bip_ready) {
         bacnet_datalink_lock(s_datalink_bip);
         datalink_maintenance_timer(1);
+        bacnet_bbmd_maintenance();
         bacnet_datalink_unlock();
     }
 }

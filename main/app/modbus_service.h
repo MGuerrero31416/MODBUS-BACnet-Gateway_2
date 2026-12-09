@@ -26,6 +26,8 @@ esp_err_t modbus_service_get_point(size_t index,
     modbus_point_state_t *state, bool *write_pending);
 /* Nonblocking acceptance only, not proof of execution. A nonzero id is required. */
 esp_err_t modbus_service_queue_write(const modbus_write_command_t *command);
+/* Mark a point's not-yet-started command for cancellation. */
+void modbus_service_cancel_pending_write(size_t index);
 
 #ifdef __cplusplus
 }

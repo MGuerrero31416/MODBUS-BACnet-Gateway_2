@@ -1,4 +1,5 @@
 #include <stdbool.h>
+#include <inttypes.h>
 #include <string.h>
 
 #include "User_Settings.h"
@@ -21,6 +22,17 @@ static TaskHandle_t bacnet_core_task_handle;
 
 static void update_display(esp_err_t *display_error)
 {
+    static const struct {
+        const char *label;
+        uint32_t instance;
+    } display_points[DISPLAY_MODBUS_VALUE_COUNT] = {
+        {"VOC:", 3},
+        {"CO2:", 4},
+        {"PM2.5:", 5},
+        {"AQI:", 7},
+    };
+    static bool missing_reported[DISPLAY_MODBUS_VALUE_COUNT];
+
     if (*display_error != ESP_OK) {
         *display_error = display_init();
     }
@@ -29,11 +41,23 @@ static void update_display(esp_err_t *display_error)
     }
 
     display_modbus_value_t values[DISPLAY_MODBUS_VALUE_COUNT] = {0};
-    for (size_t i = 0;
-         i < DISPLAY_MODBUS_VALUE_COUNT && i < USER_POINT_MAPPING_COUNT; ++i) {
+    for (size_t i = 0; i < DISPLAY_MODBUS_VALUE_COUNT; ++i) {
+        values[i].label = display_points[i].label;
+        const gateway_point_mapping_t *point = gateway_mapping_find(
+            USER_POINT_MAPPINGS, USER_POINT_MAPPING_COUNT,
+            GATEWAY_OBJECT_AI, display_points[i].instance);
+        if (!point) {
+            if (!missing_reported[i]) {
+                ESP_LOGW(TAG, "OLED mapping AI%" PRIu32 " not found",
+                    display_points[i].instance);
+                missing_reported[i] = true;
+            }
+            continue;
+        }
         modbus_point_state_t state = {0};
         bool write_pending = false;
-        if (modbus_service_get_point(i, &state, &write_pending) == ESP_OK) {
+        if (modbus_service_get_point((size_t)(point - USER_POINT_MAPPINGS),
+                &state, &write_pending) == ESP_OK) {
             values[i].value = state.value;
             values[i].available =
                 state.acquired && state.quality == MODBUS_POINT_GOOD;

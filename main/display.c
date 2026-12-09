@@ -16,6 +16,7 @@
 #define TAG "display"
 #define OLED_ADDRESS 0x3C
 #define OLED_I2C_FREQUENCY_HZ 400000
+#define OLED_I2C_TIMEOUT_MS 100
 #define OLED_SDA_GPIO 17
 #define OLED_SCL_GPIO 18
 #define OLED_RESET_GPIO 21
@@ -43,14 +44,15 @@ static uint8_t u8g2_i2c_callback(u8x8_t *u8x8, uint8_t message, uint8_t argument
             .device_address = OLED_ADDRESS,
             .scl_speed_hz = OLED_I2C_FREQUENCY_HZ,
         };
-        return i2c_master_bus_add_device(display_bus, &device_config, &display_device) == ESP_OK;
+        display_transfer_error = i2c_master_bus_add_device(display_bus, &device_config, &display_device);
+        return display_transfer_error == ESP_OK;
     }
     case U8X8_MSG_BYTE_START_TRANSFER:
         buffer_length = 0;
-        display_transfer_error = ESP_OK;
         break;
     case U8X8_MSG_BYTE_SEND:
         if (buffer_length + argument > sizeof(buffer)) {
+            display_transfer_error = ESP_ERR_INVALID_SIZE;
             return 0;
         }
         for (size_t index = 0; index < argument; index++) {
@@ -58,7 +60,10 @@ static uint8_t u8g2_i2c_callback(u8x8_t *u8x8, uint8_t message, uint8_t argument
         }
         break;
     case U8X8_MSG_BYTE_END_TRANSFER:
-        display_transfer_error = i2c_master_transmit(display_device, buffer, buffer_length, -1);
+        if (display_transfer_error == ESP_OK) {
+            display_transfer_error = i2c_master_transmit(
+                display_device, buffer, buffer_length, OLED_I2C_TIMEOUT_MS);
+        }
         return display_transfer_error == ESP_OK;
     default:
         break;
@@ -129,15 +134,18 @@ esp_err_t display_init(void)
 
     u8g2_Setup_ssd1306_i2c_128x64_noname_f(&display, U8G2_R0, u8g2_i2c_callback, u8g2_gpio_delay_callback); // U8G2_R0 = rotation
     u8g2_SetI2CAddress(&display, OLED_ADDRESS * 2);
+    display_transfer_error = ESP_OK;
     u8g2_InitDisplay(&display);
+    ESP_RETURN_ON_ERROR(display_transfer_error, TAG, "OLED display setup failed");
     const uint8_t scan_clock_command[] = {0x00, 0xD5, 0xF0};
     ESP_RETURN_ON_ERROR(i2c_master_transmit(display_device, scan_clock_command,
-                                            sizeof(scan_clock_command), -1),
+                                            sizeof(scan_clock_command), OLED_I2C_TIMEOUT_MS),
                         TAG, "OLED scan clock setup failed");
     u8g2_ClearBuffer(&display);
     ESP_RETURN_ON_ERROR(display_send_buffer(), TAG, "OLED initialization transfer failed");
     u8g2_SetContrast(&display, 140);
     u8g2_SetPowerSave(&display, 0);
+    ESP_RETURN_ON_ERROR(display_transfer_error, TAG, "OLED configuration transfer failed");
     display_ready = true;
     return ESP_OK;
 }
@@ -154,6 +162,8 @@ esp_err_t display_show_modbus_values(
     char line[24];
     bool any_available = false;
     for (size_t i = 0; i < DISPLAY_MODBUS_VALUE_COUNT; ++i) {
+        ESP_RETURN_ON_FALSE(values[i].label != NULL, ESP_ERR_INVALID_ARG, TAG,
+            "NULL Modbus display label");
         any_available |= values[i].available;
     }
     u8g2_ClearBuffer(&display);
@@ -167,10 +177,10 @@ esp_err_t display_show_modbus_values(
     u8g2_SetFont(&display, u8g2_font_6x10_tr);
     for (size_t i = 0; i < DISPLAY_MODBUS_VALUE_COUNT; ++i) {
         if (values[i].available) {
-            snprintf(line, sizeof(line), "P%u: %.6g",
-                (unsigned)(i + 1U), values[i].value);
+            snprintf(line, sizeof(line), "%s %.6g",
+                values[i].label, values[i].value);
         } else {
-            snprintf(line, sizeof(line), "P%u: --", (unsigned)(i + 1U));
+            snprintf(line, sizeof(line), "%s --", values[i].label);
         }
         u8g2_DrawStr(&display, 0, 26 + i * 12, line);
     }

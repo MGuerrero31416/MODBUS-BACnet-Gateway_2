@@ -118,6 +118,10 @@ bool tsm_get_transaction_pdu(
     uint8_t *apdu,
     uint16_t *apdu_len);
 
+/* Match a pending response to its destination and originating datalink. */
+BACNET_STACK_EXPORT
+bool tsm_transaction_matches(uint8_t invokeID, const BACNET_ADDRESS *src);
+
 BACNET_STACK_EXPORT
 bool tsm_invoke_id_free(uint8_t invokeID);
 BACNET_STACK_EXPORT

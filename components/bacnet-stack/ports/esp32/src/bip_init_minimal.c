@@ -8,6 +8,7 @@
 #include "lwip/ip4_addr.h"
 #include "bacnet/datalink/bip.h"
 #include "bacnet/datalink/bvlc.h"
+#include "bacnet/basic/bbmd/h_bbmd.h"
 #include "bacnet/bacdcode.h"
 #include <lwip/sockets.h>
 
@@ -121,6 +122,7 @@ void bip_get_my_address(BACNET_ADDRESS *my_address)
 {
     if (my_address) {
         my_address->net = 0;  /* No network number for IP */
+        my_address->mac_len = 6;
         my_address->len = 6;  /* 4 bytes for IP + 2 bytes for port */
         my_address->adr[0] = My_BIP_Address.address[0];
         my_address->adr[1] = My_BIP_Address.address[1];
@@ -128,6 +130,7 @@ void bip_get_my_address(BACNET_ADDRESS *my_address)
         my_address->adr[3] = My_BIP_Address.address[3];
         my_address->adr[4] = (My_BIP_Address.port >> 8) & 0xFF;
         my_address->adr[5] = My_BIP_Address.port & 0xFF;
+        memcpy(my_address->mac, my_address->adr, 6);
     }
 }
 
@@ -138,6 +141,7 @@ void bip_get_broadcast_address(BACNET_ADDRESS *dest)
 {
     if (dest) {
         dest->net = 0;  /* No network number for IP */
+        dest->mac_len = 6;
         dest->len = 6;  /* 4 bytes for IP + 2 bytes for port */
         dest->adr[0] = My_Broadcast_Address.address[0];
         dest->adr[1] = My_Broadcast_Address.address[1];
@@ -145,6 +149,7 @@ void bip_get_broadcast_address(BACNET_ADDRESS *dest)
         dest->adr[3] = My_Broadcast_Address.address[3];
         dest->adr[4] = (My_Broadcast_Address.port >> 8) & 0xFF;
         dest->adr[5] = My_Broadcast_Address.port & 0xFF;
+        memcpy(dest->mac, dest->adr, 6);
     }
 }
 
@@ -192,20 +197,33 @@ int bip_send_pdu(
         printf("BACnet: bip_send_pdu() - invalid socket or PDU\n");
         return 0;
     }
-    
-    /* Parse destination address from BACnet address format */
-    if (dest == NULL || dest->len != 6) {
+    if (pdu_len > sizeof(tx_buffer) - 4U) {
+        printf("BACnet: PDU exceeds BACnet/IP transmit buffer\n");
         return 0;
     }
     
+    /* Parse destination address from BACnet address format */
+    if (dest == NULL || (dest->mac_len != 6 && dest->len != 6)) {
+        return 0;
+    }
+    const uint8_t *ip = dest->mac_len == 6 ? dest->mac : dest->adr;
+    
     /* Determine if this is a broadcast address (global or subnet broadcast) */
-    if ((dest->adr[0] == 255 && dest->adr[1] == 255 && 
-         dest->adr[2] == 255 && dest->adr[3] == 255) ||
-        (dest->adr[0] == My_Broadcast_Address.address[0] &&
-         dest->adr[1] == My_Broadcast_Address.address[1] &&
-         dest->adr[2] == My_Broadcast_Address.address[2] &&
-         dest->adr[3] == My_Broadcast_Address.address[3])) {
+    if ((ip[0] == 255 && ip[1] == 255 && ip[2] == 255 && ip[3] == 255) ||
+        (ip[0] == My_Broadcast_Address.address[0] &&
+         ip[1] == My_Broadcast_Address.address[1] &&
+         ip[2] == My_Broadcast_Address.address[2] &&
+         ip[3] == My_Broadcast_Address.address[3])) {
         bvlc_function = BVLC_ORIGINAL_BROADCAST_NPDU;
+    }
+    if (bvlc_function == BVLC_ORIGINAL_BROADCAST_NPDU) {
+        BACNET_IP_ADDRESS bbmd = {0};
+        bvlc_remote_bbmd_address(&bbmd);
+        if (bbmd.port) {
+            int length = bvlc_encode_distribute_broadcast_to_network(
+                tx_buffer, sizeof(tx_buffer), pdu, pdu_len);
+            return length > 0 ? bip_send_mpdu(&bbmd, tx_buffer, (uint16_t)length) : 0;
+        }
     }
     
     /* Encode BVLC header (4 bytes: type + function + length)
@@ -229,12 +247,12 @@ int bip_send_pdu(
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(
-        ((uint32_t)dest->adr[0] << 24) |
-        ((uint32_t)dest->adr[1] << 16) |
-        ((uint32_t)dest->adr[2] << 8) |
-        ((uint32_t)dest->adr[3])
+        ((uint32_t)ip[0] << 24) |
+        ((uint32_t)ip[1] << 16) |
+        ((uint32_t)ip[2] << 8) |
+        ((uint32_t)ip[3])
     );
-    addr.sin_port = htons(((uint16_t)dest->adr[4] << 8) | dest->adr[5]);
+    addr.sin_port = htons(((uint16_t)ip[4] << 8) | ip[5]);
     
     /* Send UDP packet with BVLC wrapper */
     bytes_sent = sendto(bip_socket, (const char *)tx_buffer, total_len, 0, 
@@ -328,6 +346,24 @@ uint16_t bip_receive(
     
     bvlc_function = pdu[1];
     bvlc_length = (pdu[2] << 8) | pdu[3];
+    if (bvlc_length != received_bytes) {
+        return 0;
+    }
+    if (bvlc_function == BVLC_RESULT && received_bytes == 6) {
+        BACNET_IP_ADDRESS bbmd = {0};
+        bvlc_remote_bbmd_address(&bbmd);
+        uint32_t bbmd_ip = ((uint32_t)bbmd.address[0] << 24) |
+            ((uint32_t)bbmd.address[1] << 16) |
+            ((uint32_t)bbmd.address[2] << 8) | bbmd.address[3];
+        if (bbmd.port && ntohl(from_addr.sin_addr.s_addr) == bbmd_ip &&
+            ntohs(from_addr.sin_port) == bbmd.port) {
+            uint16_t result = 0;
+            if (bvlc_decode_result(&pdu[4], 2, &result) == 2) {
+                printf("BACnet: BBMD result 0x%04x\n", (unsigned)result);
+            }
+        }
+        return 0;
+    }
     
     /* Extract source address from socket */
     src->net = 0;  /* Local network */
@@ -340,6 +376,8 @@ uint16_t bip_receive(
     uint16_t from_port = ntohs(from_addr.sin_port);
     src->adr[4] = (from_port >> 8) & 0xFF;
     src->adr[5] = from_port & 0xFF;
+    src->mac_len = 6;
+    memcpy(src->mac, src->adr, 6);
     
     /* Process BVLC function */
     if (bvlc_function == BVLC_ORIGINAL_UNICAST_NPDU ||
@@ -364,6 +402,7 @@ uint16_t bip_receive(
             src->adr[3] = pdu[7];
             src->adr[4] = pdu[8];
             src->adr[5] = pdu[9];
+            memcpy(src->mac, src->adr, 6);
             /* Move NPDU to start of buffer */
             memmove(pdu, &pdu[offset], pdu_len);
             return pdu_len;

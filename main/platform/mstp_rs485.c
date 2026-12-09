@@ -41,13 +41,13 @@ static void mstp_rs485_set_tx_mode(bool enabled)
     ESP_ERROR_CHECK(gpio_set_level(MSTP_UART_DE_PIN, enabled ? 1 : 0));
 }
 
-void MSTP_RS485_Init(void)
+bool MSTP_RS485_Try_Init(void)
 {
     if (!USER_ENABLE_BACNET_MSTP) {
-        return;
+        return false;
     }
     if (mstp_uart_initialized) {
-        return;
+        return true;
     }
 
     uart_config_t config = {
@@ -67,19 +67,29 @@ void MSTP_RS485_Init(void)
         .intr_type = GPIO_INTR_DISABLE
     };
 
-    ESP_ERROR_CHECK(gpio_config(&io_conf));
-    mstp_rs485_set_tx_mode(false);
-
-    ESP_ERROR_CHECK(uart_param_config(MSTP_UART_PORT, &config));
-    ESP_ERROR_CHECK(uart_set_pin(
+    esp_err_t err = gpio_config(&io_conf);
+    if (err == ESP_OK) err = gpio_set_level(MSTP_UART_DE_PIN, 0);
+    if (err == ESP_OK) err = uart_param_config(MSTP_UART_PORT, &config);
+    if (err == ESP_OK) err = uart_set_pin(
         MSTP_UART_PORT, MSTP_UART_TX_PIN, MSTP_UART_RX_PIN,
-        UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
+        UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
     /* MAX485 RO is high-impedance while /RE disables the receiver. */
-    ESP_ERROR_CHECK(gpio_set_pull_mode(MSTP_UART_RX_PIN, GPIO_PULLUP_ONLY));
-
-    ESP_ERROR_CHECK(uart_driver_install(
-        MSTP_UART_PORT, MSTP_UART_RX_BUF_SIZE, MSTP_UART_TX_BUF_SIZE, 0, NULL, 0));
-    ESP_ERROR_CHECK(uart_set_mode(MSTP_UART_PORT, UART_MODE_UART));
+    if (err == ESP_OK) err = gpio_set_pull_mode(MSTP_UART_RX_PIN, GPIO_PULLUP_ONLY);
+    if (err == ESP_OK) err = uart_driver_install(
+        MSTP_UART_PORT, MSTP_UART_RX_BUF_SIZE, MSTP_UART_TX_BUF_SIZE, 0, NULL, 0);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "MS/TP UART initialization failed: %s", esp_err_to_name(err));
+        return false;
+    }
+    err = uart_set_mode(MSTP_UART_PORT, UART_MODE_UART);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "MS/TP UART mode setup failed: %s", esp_err_to_name(err));
+        esp_err_t cleanup_err = uart_driver_delete(MSTP_UART_PORT);
+        if (cleanup_err != ESP_OK) {
+            ESP_LOGE(TAG, "MS/TP UART cleanup failed: %s", esp_err_to_name(cleanup_err));
+        }
+        return false;
+    }
 
     mstp_last_activity_us = esp_timer_get_time();
     mstp_uart_initialized = true;
@@ -91,6 +101,12 @@ void MSTP_RS485_Init(void)
         (int)MSTP_UART_RX_PIN,
         (int)MSTP_UART_DE_PIN,
         (unsigned long)mstp_baud_rate);
+    return true;
+}
+
+void MSTP_RS485_Init(void)
+{
+    (void)MSTP_RS485_Try_Init();
 }
 
 void MSTP_RS485_Send(const uint8_t *payload, uint16_t payload_len)
@@ -103,6 +119,7 @@ void MSTP_RS485_Send(const uint8_t *payload, uint16_t payload_len)
     }
     if (!mstp_uart_initialized) {
         MSTP_RS485_Init();
+        if (!mstp_uart_initialized) return;
     }
 
     mstp_tx_in_progress = true;
@@ -146,6 +163,7 @@ bool MSTP_RS485_Read(uint8_t *buf)
     }
     if (!mstp_uart_initialized) {
         MSTP_RS485_Init();
+        if (!mstp_uart_initialized) return false;
     }
 
     if (!buf) {
@@ -193,8 +211,8 @@ void MSTP_RS485_Log_Rx_Sample(void)
     mstp_rx_sample_len = 0;
     portEXIT_CRITICAL(&mstp_rx_sample_lock);
     if (count > 0) {
-        ESP_LOGI(TAG, "MS/TP RX sample (%u bytes):", (unsigned)count);
-        ESP_LOG_BUFFER_HEX_LEVEL(TAG, sample, count, ESP_LOG_INFO);
+        ESP_LOGD(TAG, "MS/TP RX sample (%u bytes):", (unsigned)count);
+        ESP_LOG_BUFFER_HEX_LEVEL(TAG, sample, count, ESP_LOG_DEBUG);
     }
 }
 

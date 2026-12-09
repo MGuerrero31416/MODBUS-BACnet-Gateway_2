@@ -34,6 +34,8 @@ typedef struct analog_input_descr {
     bool Changed;
     const char *Object_Name;
     const char *Description;
+    char *Owned_Object_Name;
+    char *Owned_Description;
     void *Context;
 #if defined(INTRINSIC_REPORTING)
     uint32_t Time_Delay;

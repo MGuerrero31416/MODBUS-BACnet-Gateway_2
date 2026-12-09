@@ -30,6 +30,7 @@ idf_component_register(
         "src/bacnet/basic/sys/mstimer.c"
         "src/bacnet/basic/binding/address.c"
         "src/bacnet/basic/bbmd/h_bbmd.c"
+        "src/bacnet/basic/npdu/h_npdu.c"
         "src/bacnet/basic/service/h_apdu.c"
         "src/bacnet/basic/service/h_cov.c"
         "src/bacnet/basic/service/h_iam.c"

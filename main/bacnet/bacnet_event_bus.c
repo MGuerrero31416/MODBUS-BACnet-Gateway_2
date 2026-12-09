@@ -5,11 +5,14 @@
 
 #include "freertos/queue.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 
 static const char *TAG = "bacnet_event_bus";
 static volatile QueueHandle_t s_event_queue = NULL;  /* Volatile for multi-core safety */
 static uint32_t s_event_queue_length = 0;
 static volatile int s_event_queue_init_done = 0;
+static portMUX_TYPE s_stats_lock = portMUX_INITIALIZER_UNLOCKED;
+static bacnet_event_bus_stats_t s_stats;
 
 bool bacnet_event_bus_init(uint32_t queue_length)
 {
@@ -65,9 +68,24 @@ bool bacnet_event_bus_enqueue(const bacnet_event_t *event, TickType_t timeout)
 
     BaseType_t result = xQueueSend(s_event_queue, event, timeout);
     if (result != pdTRUE) {
+        portENTER_CRITICAL(&s_stats_lock);
+        if (event->type == BACNET_EVENT_RX_FRAME_BIP) {
+            ++s_stats.bip_drops;
+        } else if (event->type == BACNET_EVENT_RX_FRAME_MSTP) {
+            ++s_stats.mstp_drops;
+        } else {
+            ++s_stats.other_drops;
+        }
+        portEXIT_CRITICAL(&s_stats_lock);
         ESP_LOGD(TAG, "enqueue failed: queue full or timeout (type=%u)", (unsigned)event->type);
         return false;
     }
+    UBaseType_t depth = uxQueueMessagesWaiting(s_event_queue);
+    portENTER_CRITICAL(&s_stats_lock);
+    if (depth > s_stats.observed_peak_depth) {
+        s_stats.observed_peak_depth = depth;
+    }
+    portEXIT_CRITICAL(&s_stats_lock);
     
     return true;
 }
@@ -104,6 +122,28 @@ bool bacnet_event_bus_dequeue(bacnet_event_t *event, TickType_t timeout)
         }
         return false;
     }
+    if (event->timestamp_us) {
+        uint64_t now = (uint64_t)esp_timer_get_time();
+        if (now >= event->timestamp_us) {
+            uint64_t delay = now - event->timestamp_us;
+            portENTER_CRITICAL(&s_stats_lock);
+            if (delay > s_stats.max_delay_us) {
+                s_stats.max_delay_us = delay;
+            }
+            portEXIT_CRITICAL(&s_stats_lock);
+        }
+    }
     
     return true;
+}
+
+void bacnet_event_bus_get_stats(bacnet_event_bus_stats_t *stats)
+{
+    if (!stats) {
+        ESP_LOGE(TAG, "NULL event bus statistics output");
+        return;
+    }
+    portENTER_CRITICAL(&s_stats_lock);
+    *stats = s_stats;
+    portEXIT_CRITICAL(&s_stats_lock);
 }

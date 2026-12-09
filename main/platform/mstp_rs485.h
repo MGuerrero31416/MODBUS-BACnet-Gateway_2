@@ -4,6 +4,7 @@
 #include <stdbool.h>
 
 void MSTP_RS485_Init(void);
+bool MSTP_RS485_Try_Init(void);
 void MSTP_RS485_Send(const uint8_t *payload, uint16_t payload_len);
 bool MSTP_RS485_Read(uint8_t *buf);
 bool MSTP_RS485_Transmitting(void);

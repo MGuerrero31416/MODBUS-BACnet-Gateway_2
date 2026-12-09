@@ -10,6 +10,7 @@ idf_component_register(
         "bacnet/bacnet_app.c"
         "bacnet/bacnet_coordinator.c"
         "bacnet/bacnet_event_bus.c"
+        "bacnet/bacnet_npdu_dispatch.c"
         "bacnet/mapped_objects.c"
         "platform/gateway_hardware.c"
         "platform/mstp_rs485.c"

@@ -22,7 +22,7 @@ typedef struct {
  * Initialize WiFi in station mode and connect to the configured network.
  * Blocks until connected or timeout occurs.
  */
-void wifi_init_sta(void);
+esp_err_t wifi_init_sta(void);
 
 /* Scan nearby access points and return visible SSIDs in descending RSSI order. */
 int wifi_scan_get_results(
